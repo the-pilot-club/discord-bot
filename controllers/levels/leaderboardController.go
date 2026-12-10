@@ -3,117 +3,136 @@ package controllers
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"fmt"
-	"github.com/getsentry/sentry-go"
 	"io"
-	"math/rand"
 	"net/http"
+	"strconv"
+	"strings"
 	"time"
+
+	"github.com/getsentry/sentry-go"
+
 	"tpc-discord-bot/internal/config"
 )
 
+// ErrUserNotFound is returned by FindUser when the API responds with 404.
+var ErrUserNotFound = errors.New("leaderboard user not found")
+
+var httpClient = &http.Client{Timeout: 10 * time.Second}
+
 type LeaderboardController struct{}
 
-type UserCreate struct {
-	GuildID         string `json:"guildId"`
-	UserID          string `json:"userId"`
-	MessageCount    int    `json:"messageCount"`
+// LeaderboardUser is a leaderboard record as returned by the internal API.
+//
+// TotalXp is the source of truth. Level, Xp (progress into the current level)
+// and LevelXp (XP needed to go from the current level to the next) are all
+// derived from TotalXp and stored only so the API/website can display them.
+type LeaderboardUser struct {
+	GuildID         string    `json:"guildId"`
+	UserID          string    `json:"userId"`
+	MessageCount    int       `json:"messageCount"`
+	Xp              int       `json:"xp"`
+	TotalXp         int       `json:"totalXp"`
+	LevelXp         int       `json:"levelXp"`
+	Level           int       `json:"level"`
+	Rank            int       `json:"rank"`
+	NoXp            bool      `json:"noXp"`
+	MessageLastSent FlexInt64 `json:"messageLastSent"`
+}
+
+// XpUpdate holds the XP-related fields written back to the API.
+// MessageCount and MessageLastSent are only sent when non-nil, so admin
+// adjustments don't count as a message or put the user on cooldown.
+type XpUpdate struct {
+	Level           int    `json:"level"`
 	Xp              int    `json:"xp"`
 	TotalXp         int    `json:"totalXp"`
 	LevelXp         int    `json:"levelXp"`
-	Level           int    `json:"level"`
-	Rank            int    `json:"rank"`
-	NoXp            bool   `json:"noXp"`
-	MessageLastSent int64  `json:"messageLastSent"`
+	MessageCount    *int   `json:"messageCount,omitempty"`
+	MessageLastSent *int64 `json:"messageLastSent,omitempty"`
 }
 
-func (c *LeaderboardController) FindUser(id string, guildId string) (map[string]interface{}, error) {
-	url := fmt.Sprintf("%s/discord/leaderboard/users/find/%s", config.GetBaseUrl(guildId, "Internal API"), id)
-	resp, err := c.sendRequest("GET", url, nil, guildId)
+// FlexInt64 accepts a JSON number, a numeric string, or null.
+type FlexInt64 int64
+
+func (f *FlexInt64) UnmarshalJSON(b []byte) error {
+	s := strings.Trim(strings.TrimSpace(string(b)), `"`)
+	if s == "" || s == "null" {
+		*f = 0
+		return nil
+	}
+	v, err := strconv.ParseFloat(s, 64)
 	if err != nil {
-		sentry.CaptureException(err)
+		return fmt.Errorf("messageLastSent: %w", err)
+	}
+	*f = FlexInt64(v)
+	return nil
+}
+
+func (c *LeaderboardController) userUrl(id, guildId string) string {
+	return fmt.Sprintf("%s/discord/leaderboard/users/%s", config.GetBaseUrl(guildId, "Internal API"), id)
+}
+
+func (c *LeaderboardController) FindUser(id string, guildId string) (*LeaderboardUser, error) {
+	url := fmt.Sprintf("%s/discord/leaderboard/users/find/%s", config.GetBaseUrl(guildId, "Internal API"), id)
+	body, err := c.sendRequest("GET", url, nil, guildId)
+	if err != nil {
+		if !errors.Is(err, ErrUserNotFound) {
+			sentry.CaptureException(err)
+		}
 		return nil, err
 	}
 
-	var result map[string]interface{}
-	err = json.NewDecoder(resp.Body).Decode(&result)
-	return result, err
+	var user LeaderboardUser
+	if err := json.Unmarshal(body, &user); err != nil {
+		sentry.CaptureException(err)
+		return nil, err
+	}
+	return &user, nil
 }
 
-func (c *LeaderboardController) AddUser(userId, guildId string) error {
+func (c *LeaderboardController) AddUser(userId, guildId string, initial XpUpdate) error {
 	url := fmt.Sprintf("%s/discord/leaderboard/users/create", config.GetBaseUrl(guildId, "Internal API"))
-	xpPerMessage := rand.Intn(15) + 10
-	data := UserCreate{
-		GuildID:         guildId,
-		UserID:          userId,
-		MessageCount:    1,
-		Xp:              xpPerMessage,
-		TotalXp:         xpPerMessage,
-		LevelXp:         0,
-		Level:           0,
-		Rank:            0,
-		NoXp:            false,
-		MessageLastSent: time.Now().UnixMilli(),
+	data := LeaderboardUser{
+		GuildID:      guildId,
+		UserID:       userId,
+		MessageCount: 1,
+		Xp:           initial.Xp,
+		TotalXp:      initial.TotalXp,
+		LevelXp:      initial.LevelXp,
+		Level:        initial.Level,
+	}
+	if initial.MessageLastSent != nil {
+		data.MessageLastSent = FlexInt64(*initial.MessageLastSent)
 	}
 	_, err := c.sendRequest("POST", url, data, guildId)
 	return err
 }
 
+// UpdateUserRole stores the highest level-reward role the user holds ("" for none).
 func (c *LeaderboardController) UpdateUserRole(id, roleId string, guildId string) error {
-	url := fmt.Sprintf("%s/discord/leaderboard/users/%s", config.GetBaseUrl(guildId, "Internal API"), id)
-	data := map[string]string{"roleId": roleId}
-	_, err := c.sendRequest("PATCH", url, data, guildId)
+	_, err := c.sendRequest("PATCH", c.userUrl(id, guildId), map[string]string{"roleId": roleId}, guildId)
 	return err
 }
 
-func (c *LeaderboardController) UpdateUserLevel(id string, level, messageCount, xp, levelXp int, guildId string) error {
-	url := fmt.Sprintf("%s/discord/leaderboard/users/%s", config.GetBaseUrl(guildId, "Internal API"), id)
-	data := map[string]interface{}{
-		"level":        level,
-		"userId":       id,
-		"messageCount": messageCount,
-		"xp":           xp,
-		"levelXp":      levelXp,
-	}
-	_, err := c.sendRequest("PATCH", url, data, guildId)
-	return err
-}
-
-func (c *LeaderboardController) UpdateUserPoints(id string, level, messageCount, xp, totalXp, levelXp int, messageLastSent int64, guildId string) error {
-	url := fmt.Sprintf("%s/discord/leaderboard/users/%s", config.GetBaseUrl(guildId, "Internal API"), id)
-	data := map[string]interface{}{
-		"level":           level,
-		"messageCount":    messageCount,
-		"xp":              xp,
-		"totalXp":         totalXp,
-		"levelXp":         levelXp,
-		"messageLastSent": messageLastSent,
-	}
-	_, err := c.sendRequest("PATCH", url, data, guildId)
-	return err
-}
-
-func (c *LeaderboardController) AddXp(id string, xp, totalXp, level, levelXp int, guildId string) error {
-	url := fmt.Sprintf("%s/discord/leaderboard/users/%s", config.GetBaseUrl(guildId, "Internal API"), id)
-	data := map[string]interface{}{
-		"level":   level,
-		"xp":      xp,
-		"totalXp": totalXp,
-		"levelXp": levelXp,
-	}
-	_, err := c.sendRequest("PATCH", url, data, guildId)
+// UpdateUserXp writes level/XP state for a user.
+func (c *LeaderboardController) UpdateUserXp(id string, update XpUpdate, guildId string) error {
+	_, err := c.sendRequest("PATCH", c.userUrl(id, guildId), update, guildId)
 	return err
 }
 
 func (c *LeaderboardController) NoUserXp(id string, xp bool, guildId string) error {
-	url := fmt.Sprintf("%s/discord/leaderboard/users/%s", config.GetBaseUrl(guildId, "Internal API"), id)
-	data := map[string]bool{"noXp": xp}
-	_, err := c.sendRequest("PATCH", url, data, guildId)
+	_, err := c.sendRequest("PATCH", c.userUrl(id, guildId), map[string]bool{"noXp": xp}, guildId)
 	return err
 }
 
-// Helper function to handle HTTP requests
-func (c *LeaderboardController) sendRequest(method, url string, body interface{}, guildId string) (*http.Response, error) {
+// sendRequest performs the HTTP request and returns the response body.
+func (c *LeaderboardController) sendRequest(method, url string, body interface{}, guildId string) ([]byte, error) {
+	if strings.HasPrefix(url, "/") {
+		return nil, fmt.Errorf("no 'Internal API' baseurl configured for guild %s", guildId)
+	}
+
 	var bodyReader io.Reader
 	if body != nil {
 		jsonData, err := json.Marshal(body)
@@ -128,21 +147,28 @@ func (c *LeaderboardController) sendRequest(method, url string, body interface{}
 		return nil, err
 	}
 
-	// Set headers
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("Accept", "application/json")
 	req.Header.Set("User-Agent", "TPCDiscordBot")
 	req.Header.Set("X-API-Key", config.GetInternalApiKey(guildId))
 
-	client := &http.Client{}
-	resp, err := client.Do(req)
+	resp, err := httpClient.Do(req)
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+
+	respBody, err := io.ReadAll(resp.Body)
 	if err != nil {
 		return nil, err
 	}
 
+	if resp.StatusCode == http.StatusNotFound {
+		return nil, ErrUserNotFound
+	}
 	if resp.StatusCode >= 400 {
-		return nil, fmt.Errorf("request failed with status: %d", resp.StatusCode)
+		return nil, fmt.Errorf("%s %s failed with status: %d", method, url, resp.StatusCode)
 	}
 
-	return resp, nil
+	return respBody, nil
 }

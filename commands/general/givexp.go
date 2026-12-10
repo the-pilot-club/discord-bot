@@ -1,8 +1,8 @@
 package general
 
 import (
+	"errors"
 	"fmt"
-	"time"
 
 	"github.com/bwmarrin/discordgo"
 	"github.com/getsentry/sentry-go"
@@ -11,115 +11,111 @@ import (
 	"tpc-discord-bot/internal/leveling"
 )
 
+// HandleGiveXpCommand handles /givexp <user> <amount>.
 func HandleGiveXpCommand(s *discordgo.Session, i *discordgo.InteractionCreate) {
-	// Get command options
-	options := i.ApplicationCommandData().Options
-	targetUser := options[0].UserValue(s)
-	xpAmount := options[1].IntValue()
+	adjustXp(s, i, 1)
+}
 
-	// Skip if target is a bot
+// HandleRemoveXpCommand handles /removexp <user> <amount>.
+func HandleRemoveXpCommand(s *discordgo.Session, i *discordgo.InteractionCreate) {
+	adjustXp(s, i, -1)
+}
+
+func adjustXp(s *discordgo.Session, i *discordgo.InteractionCreate, sign int) {
+	var targetUser *discordgo.User
+	var amount int
+	for _, opt := range i.ApplicationCommandData().Options {
+		switch opt.Name {
+		case "user":
+			targetUser = opt.UserValue(s)
+		case "amount":
+			amount = int(opt.IntValue())
+		}
+	}
+
+	if targetUser == nil || amount <= 0 {
+		respondEphemeral(s, i, "Please provide a user and a positive whole number of XP.")
+		return
+	}
 	if targetUser.Bot {
-		err := s.InteractionRespond(i.Interaction, &discordgo.InteractionResponse{
-			Type: discordgo.InteractionResponseChannelMessageWithSource,
-			Data: &discordgo.InteractionResponseData{
-				Content: "Cannot give XP to a bot!",
-				Flags:   discordgo.MessageFlagsEphemeral,
-			},
-		})
-		if err != nil {
-			sentry.CaptureException(err)
-		}
+		respondEphemeral(s, i, "Bots don't earn XP!")
 		return
 	}
 
-	controller := &controllers.LeaderboardController{}
-
-	// if user not found, tell the user that the user if not found and return
-	user, err := controller.FindUser(targetUser.ID, i.GuildID)
-	if err != nil {
-		err := s.InteractionRespond(i.Interaction, &discordgo.InteractionResponse{
-			Type: discordgo.InteractionResponseChannelMessageWithSource,
-			Data: &discordgo.InteractionResponseData{
-				Content: "You are kind, but the user not found!",
-				Flags:   discordgo.MessageFlagsEphemeral,
-			},
-		})
-		if err != nil {
-			sentry.CaptureException(err)
-		}
-		return
-	}
-
-	// Check if user has noXp flag
-	if noXp, ok := user["noXp"].(bool); ok && noXp {
-		err := s.InteractionRespond(i.Interaction, &discordgo.InteractionResponse{
-			Type: discordgo.InteractionResponseChannelMessageWithSource,
-			Data: &discordgo.InteractionResponseData{
-				Content: "This user has XP disabled!",
-				Flags:   discordgo.MessageFlagsEphemeral,
-			},
-		})
-		if err != nil {
-			sentry.CaptureException(err)
-		}
-		return
-	}
-
-	// Get current user stats
-	currentLevel := int(user["level"].(float64))
-	currentXp := int(user["xp"].(float64))
-	totalXp := int(user["totalXp"].(float64))
-	messageCount := int(user["messageCount"].(float64))
-
-	// Calculate new level
-	newLevel, requiredXp := leveling.CalculateUserLevel(currentLevel, currentXp+int(xpAmount))
-
-	if newLevel > currentLevel {
-		// Level up
-		content := fmt.Sprintf("Congrats <@%v>, you just advanced to TPC **level %v **!", targetUser.ID, newLevel)
-		_, err = s.ChannelMessageSend(i.ChannelID, content)
-		if err != nil {
-			sentry.CaptureException(err)
-			return
-		}
-
-		err = controller.UpdateUserLevel(targetUser.ID, newLevel, messageCount+1, 1, requiredXp, i.GuildID)
-		if err != nil {
-			sentry.CaptureException(err)
-			return
-		}
-
-		// Check and assign role rewards
-		leveling.CheckRoleRewards(s, i.Interaction.Member.GuildID, targetUser.ID, controller, newLevel)
-		return
-	}
-
-	// Update points
-	err = controller.UpdateUserPoints(
-		targetUser.ID,
-		newLevel,
-		messageCount+1,
-		currentXp+int(xpAmount),
-		totalXp+int(xpAmount),
-		requiredXp,
-		time.Now().Add(time.Minute).UnixMilli(),
-		i.GuildID,
-	)
+	// Acknowledge right away: the API calls below can take longer than
+	// Discord's 3 second interaction deadline.
+	err := s.InteractionRespond(i.Interaction, &discordgo.InteractionResponse{
+		Type: discordgo.InteractionResponseDeferredChannelMessageWithSource,
+		Data: &discordgo.InteractionResponseData{Flags: discordgo.MessageFlagsEphemeral},
+	})
 	if err != nil {
 		sentry.CaptureException(err)
 		return
 	}
 
-	// Send success response
-	err = s.InteractionRespond(i.Interaction, &discordgo.InteractionResponse{
+	controller := &controllers.LeaderboardController{}
+	user, err := controller.FindUser(targetUser.ID, i.GuildID)
+	if errors.Is(err, controllers.ErrUserNotFound) {
+		editResponse(s, i, fmt.Sprintf("<@%s> isn't on the leaderboard yet.", targetUser.ID))
+		return
+	}
+	if err != nil {
+		editResponse(s, i, "Couldn't reach the leaderboard API, please try again later.")
+		return
+	}
+	if user.NoXp {
+		editResponse(s, i, "This user has XP disabled!")
+		return
+	}
+
+	// Admin adjustments don't touch messageCount or the message cooldown.
+	change := leveling.ApplyXpDelta(user, sign*amount)
+	if err := controller.UpdateUserXp(targetUser.ID, change.Update, i.GuildID); err != nil {
+		sentry.CaptureException(err)
+		editResponse(s, i, "Failed to update XP, please try again later.")
+		return
+	}
+
+	leveling.SyncRoleRewards(s, i.GuildID, targetUser.ID, controller, change.OldLevel, change.NewLevel)
+
+	if change.NewLevel > change.OldLevel {
+		content := fmt.Sprintf("Congrats <@%v>, you just advanced to TPC **level %v**!", targetUser.ID, change.NewLevel)
+		if _, err := s.ChannelMessageSend(i.ChannelID, content); err != nil {
+			sentry.CaptureException(err)
+		}
+	}
+
+	verb, prep := "gave", "to"
+	if sign < 0 {
+		verb, prep = "removed", "from"
+	}
+	applied := change.NewTotalXp - change.OldTotalXp
+	if applied < 0 {
+		applied = -applied
+	}
+	msg := fmt.Sprintf("Successfully %s %d XP %s <@%s>. They now have %d total XP (level %d, %d/%d to next level).",
+		verb, applied, prep, targetUser.ID, change.NewTotalXp, change.NewLevel, change.Progress.Xp, change.Progress.LevelXp)
+	if change.NewLevel != change.OldLevel {
+		msg += fmt.Sprintf("\nLevel changed: %d → %d.", change.OldLevel, change.NewLevel)
+	}
+	editResponse(s, i, msg)
+}
+
+func respondEphemeral(s *discordgo.Session, i *discordgo.InteractionCreate, content string) {
+	err := s.InteractionRespond(i.Interaction, &discordgo.InteractionResponse{
 		Type: discordgo.InteractionResponseChannelMessageWithSource,
 		Data: &discordgo.InteractionResponseData{
-			Content: fmt.Sprintf("Successfully gave %d XP to <@%s>!", xpAmount, targetUser.ID),
+			Content: content,
 			Flags:   discordgo.MessageFlagsEphemeral,
 		},
 	})
 	if err != nil {
 		sentry.CaptureException(err)
-		return
+	}
+}
+
+func editResponse(s *discordgo.Session, i *discordgo.InteractionCreate, content string) {
+	if _, err := s.InteractionResponseEdit(i.Interaction, &discordgo.WebhookEdit{Content: &content}); err != nil {
+		sentry.CaptureException(err)
 	}
 }

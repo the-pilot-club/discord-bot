@@ -1,27 +1,24 @@
 package handlers
 
 import (
+	"errors"
 	"fmt"
-	"math/rand"
-	"strconv"
 	"time"
 
+	"github.com/bwmarrin/discordgo"
 	"github.com/getsentry/sentry-go"
 
 	controllers "tpc-discord-bot/controllers/levels"
 	"tpc-discord-bot/internal/config"
 	"tpc-discord-bot/internal/leveling"
-
-	"github.com/bwmarrin/discordgo"
 )
 
-type LevelingConfig struct {
-	XpRate float64
-}
+// xpRate multiplies the XP awarded per message (1.0 = MEE6 default).
+const xpRate = 1.0
 
 func HandleXpGive(s *discordgo.Session, m *discordgo.MessageCreate) {
 	// Skip if message is from bot or not in guild
-	if m.Author.Bot || m.GuildID == "" || !config.GetXpGiveEnabled(m.GuildID) {
+	if m.Author == nil || m.Author.Bot || m.GuildID == "" || !config.GetXpGiveEnabled(m.GuildID) {
 		return
 	}
 
@@ -30,95 +27,61 @@ func HandleXpGive(s *discordgo.Session, m *discordgo.MessageCreate) {
 		return
 	}
 
+	channel, err := s.State.Channel(m.ChannelID)
+	if err != nil {
+		channel, err = s.Channel(m.ChannelID)
+		if err != nil {
+			return
+		}
+	}
+	if !config.ValidXpChannel(m.GuildID, channel) {
+		return
+	}
+
 	controller := &controllers.LeaderboardController{}
-	levelingConfig := LevelingConfig{XpRate: 1.0}
+	xpToAssign := int(float64(leveling.RandomMessageXp()) * xpRate)
+	nextAllowed := time.Now().Add(leveling.MessageCooldown).UnixMilli()
 
-	// Get channel
-	channel, err := s.Channel(m.ChannelID)
-	if err != nil {
-		return
-	}
-
-	// Check if channel is in XP channels list
-	channelAllowed := config.ValidXpChannel(m.GuildID, channel)
-	if !channelAllowed {
-		return
-	}
-
-	// Find or create user
 	user, err := controller.FindUser(m.Author.ID, m.GuildID)
+	if errors.Is(err, controllers.ErrUserNotFound) {
+		// First message: create the user with this message's XP.
+		change := leveling.ApplyXpDelta(&controllers.LeaderboardUser{}, xpToAssign)
+		change.Update.MessageLastSent = &nextAllowed
+		if err := controller.AddUser(m.Author.ID, m.GuildID, change.Update); err != nil {
+			sentry.CaptureException(err)
+		}
+		return
+	}
 	if err != nil {
-		// Add user if not found
-		err = controller.AddUser(m.Author.ID, m.GuildID)
-		if err != nil {
-			return
-		}
+		// API error: don't create a duplicate user, just skip this message.
 		return
 	}
 
-	// Check if user has noXp flag
-	if noXp, ok := user["noXp"].(bool); ok && noXp {
+	if user.NoXp {
 		return
 	}
 
-	//Add a check to see if member has sent a message in the last minute
-	if processLastMessageSent(user["messageLastSent"].(string)) {
+	// messageLastSent holds the earliest time (unix ms) the next message may earn XP.
+	if int64(user.MessageLastSent) > time.Now().UnixMilli() {
 		return
 	}
 
-	// Calculate XP
-	xpPerMessage := rand.Intn(15) + 10 // Random between 7-12
-	xpToAssign := float64(xpPerMessage) * levelingConfig.XpRate
+	change := leveling.ApplyXpDelta(user, xpToAssign)
+	messageCount := user.MessageCount + 1
+	change.Update.MessageCount = &messageCount
+	change.Update.MessageLastSent = &nextAllowed
 
-	// Get current user stats
-	currentLevel := int(user["level"].(float64))
-	currentXp := int(user["xp"].(float64))
-	totalXp := int(user["totalXp"].(float64))
-	messageCount := int(user["messageCount"].(float64))
-
-	// Calculate new level
-	newLevel, requiredXp := leveling.CalculateUserLevel(currentLevel, currentXp+int(xpToAssign))
-
-	if newLevel > currentLevel {
-		// Level up
-		content := fmt.Sprintf("Congrats <@%v>, you just advanced to TPC **level %v **!", m.Author.ID, newLevel)
-		_, err = s.ChannelMessageSend(m.ChannelID, content)
-		if err != nil {
-			return
-		}
-
-		err = controller.UpdateUserLevel(m.Author.ID, newLevel, messageCount+1, 1, requiredXp, m.GuildID)
-		if err != nil {
-			return
-		}
-
-		// Check and assign role rewards
-		leveling.CheckRoleRewards(s, m.GuildID, m.Author.ID, controller, newLevel)
-		return
-	}
-
-	// Update points
-	err = controller.UpdateUserPoints(
-		m.Author.ID,
-		newLevel,
-		messageCount+1,
-		currentXp+int(xpToAssign),
-		totalXp+int(xpToAssign),
-		requiredXp,
-		time.Now().Add(time.Minute).UnixMilli(),
-		m.GuildID,
-	)
-}
-
-func processLastMessageSent(m string) bool {
-	i, err := strconv.ParseInt(m, 10, 64)
-
-	if err != nil {
+	if err := controller.UpdateUserXp(m.Author.ID, change.Update, m.GuildID); err != nil {
 		sentry.CaptureException(err)
+		return
 	}
 
-	if i > time.Now().UnixMilli() {
-		return true
+	if change.NewLevel > change.OldLevel {
+		content := fmt.Sprintf("Congrats <@%v>, you just advanced to TPC **level %v**!", m.Author.ID, change.NewLevel)
+		if _, err := s.ChannelMessageSend(m.ChannelID, content); err != nil {
+			sentry.CaptureException(err)
+		}
 	}
-	return false
+
+	leveling.SyncRoleRewards(s, m.GuildID, m.Author.ID, controller, change.OldLevel, change.NewLevel)
 }

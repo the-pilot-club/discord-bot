@@ -53,6 +53,9 @@ func GuildCommands(s *discordgo.Session, i *discordgo.InteractionCreate) {
 		"givexp": func(s *discordgo.Session, i *discordgo.InteractionCreate) {
 			go general.HandleGiveXpCommand(s, i)
 		},
+		"removexp": func(s *discordgo.Session, i *discordgo.InteractionCreate) {
+			go general.HandleRemoveXpCommand(s, i)
+		},
 		"giveaway": func(s *discordgo.Session, i *discordgo.InteractionCreate) {
 			go giveaway.GiveawayMain(s, i)
 		},

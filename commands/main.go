@@ -19,6 +19,7 @@ var (
 	AdminPerms     int64 = discordgo.PermissionAdministrator
 	StaffPerms     int64 = discordgo.PermissionMentionEveryone
 	ModPerms       int64 = discordgo.PermissionBanMembers
+	minXpAmount          = 1.0
 	GuildID              = flag.String("guild", genEnvGuild(), "Test guild ID. If not passed - bot registers commands globally")
 	GlobalCommands       = []*discordgo.ApplicationCommand{
 		// fun
@@ -226,6 +227,27 @@ var (
 					Name:        "amount",
 					Description: "Amount of XP to give as a whole number - no partial gimmies here!",
 					Required:    true,
+					MinValue:    &minXpAmount,
+				},
+			},
+		},
+		{
+			Name:                     "removexp",
+			Description:              "Remove XP from a user (their level drops if needed)",
+			DefaultMemberPermissions: &StaffPerms,
+			Options: []*discordgo.ApplicationCommandOption{
+				{
+					Type:        discordgo.ApplicationCommandOptionUser,
+					Name:        "user",
+					Description: "The user to remove XP from",
+					Required:    true,
+				},
+				{
+					Type:        discordgo.ApplicationCommandOptionInteger,
+					Name:        "amount",
+					Description: "Amount of XP to remove as a whole number",
+					Required:    true,
+					MinValue:    &minXpAmount,
 				},
 			},
 		},
