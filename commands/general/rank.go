@@ -94,16 +94,6 @@ func editRankError(s *discordgo.Session, i *discordgo.InteractionCreate, content
 }
 
 func parseLeaderboardStats(user map[string]interface{}) (*leaderboardStats, error) {
-	level, err := leaderboardInt(user, "level")
-	if err != nil {
-		return nil, err
-	}
-
-	currentXp, err := leaderboardInt(user, "xp")
-	if err != nil {
-		return nil, err
-	}
-
 	totalXp, err := leaderboardInt(user, "totalXp")
 	if err != nil {
 		return nil, err
@@ -114,11 +104,12 @@ func parseLeaderboardStats(user map[string]interface{}) (*leaderboardStats, erro
 		return nil, err
 	}
 
+	progress := leveling.ProgressFromTotalXp(totalXp)
 	stats := &leaderboardStats{
 		Rank:         leaderboardOptionalInt(user, "rank"),
-		Level:        level,
-		CurrentXp:    currentXp,
-		TotalXp:      totalXp,
+		Level:        progress.Level,
+		CurrentXp:    progress.CurrentXp,
+		TotalXp:      progress.TotalXp,
 		MessageCount: messageCount,
 		NoXp:         leaderboardOptionalBool(user, "noXp"),
 	}

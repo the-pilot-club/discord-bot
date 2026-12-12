@@ -18,12 +18,15 @@ import (
 
 type LeaderboardController struct{}
 
+var leaderboardClient = &http.Client{Timeout: 10 * time.Second}
+
 type UserStats struct {
-	Level        int
-	CurrentXp    int
-	TotalXp      int
-	MessageCount int
-	NoXp         bool
+	MessageLastSent int64
+	Level           int
+	CurrentXp       int
+	TotalXp         int
+	MessageCount    int
+	NoXp            bool
 }
 
 type LeaderboardPage struct {
@@ -77,12 +80,12 @@ func (c *LeaderboardController) FindUserStats(id, guildID string) (*UserStats, b
 }
 
 func parseUserStats(user map[string]interface{}) (*UserStats, error) {
-	level, err := leaderboardInt(user, "level")
+	level, err := optionalStat(user, "level")
 	if err != nil {
 		return nil, err
 	}
 
-	currentXp, err := leaderboardInt(user, "xp")
+	currentXp, err := optionalStat(user, "xp")
 	if err != nil {
 		return nil, err
 	}
@@ -92,18 +95,29 @@ func parseUserStats(user map[string]interface{}) (*UserStats, error) {
 		return nil, err
 	}
 
-	messageCount, err := leaderboardInt(user, "messageCount")
+	messageCount, err := optionalStat(user, "messageCount")
 	if err != nil {
 		return nil, err
 	}
 
-	return &UserStats{
+	lastSent, err := optionalStat(user, "messageLastSent")
+	if err != nil {
+		return nil, err
+	}
+	return &UserStats{MessageLastSent: int64(lastSent),
 		Level:        level,
 		CurrentXp:    currentXp,
 		TotalXp:      totalXp,
 		MessageCount: messageCount,
 		NoXp:         leaderboardOptionalBool(user["noXp"]),
 	}, nil
+}
+
+func optionalStat(user map[string]interface{}, key string) (int, error) {
+	if user[key] == nil {
+		return 0, nil
+	}
+	return leaderboardInt(user, key)
 }
 
 func leaderboardInt(user map[string]interface{}, key string) (int, error) {
@@ -253,6 +267,9 @@ func closeResponseBody(resp *http.Response) {
 
 // Helper function to handle HTTP requests
 func (c *LeaderboardController) sendRequest(method, url string, body interface{}, guildId string) (*http.Response, error) {
+	if strings.HasPrefix(url, "/") {
+		return nil, fmt.Errorf("no Internal API base URL configured for guild %s", guildId)
+	}
 	var bodyReader io.Reader
 	if body != nil {
 		jsonData, err := json.Marshal(body)
@@ -273,8 +290,7 @@ func (c *LeaderboardController) sendRequest(method, url string, body interface{}
 	req.Header.Set("User-Agent", "TPCDiscordBot")
 	req.Header.Set("X-API-Key", config.GetInternalApiKey(guildId))
 
-	client := &http.Client{}
-	resp, err := client.Do(req)
+	resp, err := leaderboardClient.Do(req)
 	if err != nil {
 		return nil, err
 	}

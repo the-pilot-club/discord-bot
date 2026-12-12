@@ -1,16 +1,34 @@
 package leveling
 
 import (
-	"math"
+	"errors"
+	"math/rand"
+	"time"
 
 	controllers "tpc-discord-bot/controllers/levels"
 	"tpc-discord-bot/internal/config"
 
 	"github.com/bwmarrin/discordgo"
+	"github.com/getsentry/sentry-go"
 )
 
+const (
+	MinMessageXp    = 15
+	MaxMessageXp    = 25
+	MessageCooldown = time.Minute
+)
+
+// RandomMessageXp returns the XP awarded for a single message.
+func RandomMessageXp() int {
+	return rand.Intn(MaxMessageXp-MinMessageXp+1) + MinMessageXp
+}
+
+var ErrXpDisabled = errors.New("XP disabled")
+var ErrNoRecord = errors.New("no leaderboard record")
+
+// XpForNextLevel uses the MEE6 cost for advancing one level.
 func XpForNextLevel(currentLevel int) int {
-	return int(math.Pow(float64(currentLevel+1), 2) * 100)
+	return 5*currentLevel*currentLevel + 50*currentLevel + 100
 }
 
 type UserProgress struct {
@@ -49,7 +67,13 @@ func awardXp(store leaderboardXpStore, guildID, userID string, amount int, syncR
 		stats = &controllers.UserStats{}
 	}
 
-	change := ApplyXpDelta(stats.Level, stats.CurrentXp, stats.TotalXp, amount)
+	if stats.NoXp {
+		return UserProgressChange{}, ErrXpDisabled
+	}
+	if !found && amount < 0 {
+		return UserProgressChange{}, ErrNoRecord
+	}
+	change := ApplyXpDelta(stats.TotalXp, amount)
 	if !found {
 		err = store.CreateUserRecord(controllers.UserCreate{
 			GuildID:         guildID,
@@ -83,12 +107,12 @@ func awardXp(store leaderboardXpStore, guildID, userID string, amount int, syncR
 	return change, nil
 }
 
-func TotalXpForLevel(level int) int {
-	if level <= 0 {
-		return 0
+func TotalXpForLevel(l int) int {
+	total := 0
+	for i := 0; i < l; i++ {
+		total += XpForNextLevel(i)
 	}
-
-	return 100 * level * (level + 1) * (2*level + 1) / 6
+	return total
 }
 
 func ProgressFromTotalXp(totalXp int) UserProgress {
@@ -115,30 +139,9 @@ func ProgressFromTotalXp(totalXp int) UserProgress {
 	}
 }
 
-func NormalizeProgress(level, currentXp, totalXp int) UserProgress {
-	if level < 0 {
-		level = 0
-	}
-
-	if currentXp < 0 {
-		currentXp = 0
-	}
-
-	if totalXp < 0 {
-		totalXp = 0
-	}
-
-	minimumTotalXp := TotalXpForLevel(level) + currentXp
-	if minimumTotalXp > totalXp {
-		totalXp = minimumTotalXp
-	}
-
-	return ProgressFromTotalXp(totalXp)
-}
-
-func ApplyXpDelta(level, currentXp, totalXp, delta int) UserProgressChange {
-	before := NormalizeProgress(level, currentXp, totalXp)
-
+// Stored level and in-level XP may still reflect the previous curve.
+func ApplyXpDelta(totalXp, delta int) UserProgressChange {
+	before := ProgressFromTotalXp(totalXp)
 	afterTotalXp := before.TotalXp + delta
 	if afterTotalXp < 0 {
 		afterTotalXp = 0
@@ -175,7 +178,10 @@ func SyncRoleRewards(s *discordgo.Session, guildID string, userID string,
 
 	member, err := s.State.Member(guildID, userID)
 	if err != nil || member == nil {
-		member, _ = s.GuildMember(guildID, userID)
+		member, err = s.GuildMember(guildID, userID)
+		if err != nil {
+			sentry.CaptureException(err)
+		}
 	}
 
 	currentRoles := make(map[string]struct{}, len(roleRewards))
@@ -194,6 +200,9 @@ func SyncRoleRewards(s *discordgo.Session, guildID string, userID string,
 			if _, hasRole := currentRoles[reward.RoleID]; !hasRole || !knownRoles {
 				if err := s.GuildMemberRoleAdd(guildID, userID, reward.RoleID); err == nil {
 					currentRoles[reward.RoleID] = struct{}{}
+				} else {
+					sentry.CaptureException(err)
+					continue
 				}
 			}
 
@@ -208,12 +217,14 @@ func SyncRoleRewards(s *discordgo.Session, guildID string, userID string,
 		if _, hasRole := currentRoles[reward.RoleID]; hasRole || !knownRoles {
 			if err := s.GuildMemberRoleRemove(guildID, userID, reward.RoleID); err == nil {
 				delete(currentRoles, reward.RoleID)
+			} else {
+				sentry.CaptureException(err)
 			}
 		}
 	}
 
-	if highestRewardRoleID != "" {
-		_ = controller.UpdateUserRole(userID, highestRewardRoleID, guildID)
+	if err := controller.UpdateUserRole(userID, highestRewardRoleID, guildID); err != nil {
+		sentry.CaptureException(err)
 	}
 }
 

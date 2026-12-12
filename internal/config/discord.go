@@ -152,15 +152,23 @@ func LoadAllServerConfig(configPath string) (map[string]ServerConfig, error) {
 		return nil, errors.New("failed to load server configs")
 	}
 	for _, f := range files {
-		if !f.IsDir() {
-			cfg, err := LoadServerConfig(fmt.Sprintf("%s/%s", configPath, f.Name()))
-			if err != nil {
-				sentry.CaptureException(err)
-				log.Print(err)
-				return nil, nil
-			}
-			cfgs[cfg.Id] = *cfg
+		if f.IsDir() {
+			continue
 		}
+		name := f.Name()
+		if !strings.HasSuffix(name, ".yaml") && !strings.HasSuffix(name, ".yml") {
+			continue
+		}
+		cfg, err := LoadServerConfig(fmt.Sprintf("%s/%s", configPath, name))
+		if err != nil {
+			// Skip the broken file instead of dropping every server's config.
+			log.Printf("skipping config %s: %v", name, err)
+			continue
+		}
+		cfgs[cfg.Id] = *cfg
+	}
+	if len(cfgs) == 0 {
+		return nil, errors.New("no server configs loaded")
 	}
 	return cfgs, nil
 }
@@ -176,6 +184,9 @@ func LoadServerConfig(configPath string) (*ServerConfig, error) {
 	if err != nil {
 		sentry.CaptureException(err)
 		return nil, err
+	}
+	if strings.TrimSpace(cfg.Id) == "" {
+		return nil, errors.New("missing server ID")
 	}
 	// TODO: Validate that roles aren't duplicated
 	// TODO: Validate role criteria
@@ -200,7 +211,11 @@ func IntervalReloadConfigs() {
 	for {
 		time.Sleep(5 * time.Minute)
 		log.Print("Reloading server configs")
-		configs = LoadAllServerConfigOrPanic(ConfigPath)
+		if cfgs := LoadAllServerConfigOrPanic(ConfigPath); len(cfgs) > 0 {
+			configs = cfgs
+		} else {
+			log.Print("Config reload failed, keeping previous configs")
+		}
 	}
 }
 
@@ -242,7 +257,7 @@ func GetEmojiId(id string, name string) string {
 			EmojiId = cfg.Emojis[i].Id
 		}
 	}
-	return EmojiId
+	return strings.TrimPrefix(strings.TrimSuffix(strings.TrimPrefix(EmojiId, "<"), ">"), ":")
 }
 
 func GetRoleRewards(id string) []RoleReward {
@@ -261,7 +276,7 @@ func GetBaseUrl(id string, name string) string {
 			BaseUrl = cfg.BaseUrl[i].Value()
 		}
 	}
-	return BaseUrl
+	return strings.TrimSuffix(BaseUrl, "/")
 }
 
 func GetInternalApiKey(id string) string {

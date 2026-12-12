@@ -2,9 +2,6 @@ package handlers
 
 import (
 	"fmt"
-	"math/rand"
-	"strconv"
-	"strings"
 	"time"
 
 	"github.com/getsentry/sentry-go"
@@ -16,13 +13,9 @@ import (
 	"github.com/bwmarrin/discordgo"
 )
 
-type LevelingConfig struct {
-	XpRate float64
-}
-
 func HandleXpGive(s *discordgo.Session, m *discordgo.MessageCreate) {
 	// Skip if message is from bot or not in guild
-	if m.Author.Bot || m.GuildID == "" || !config.GetXpGiveEnabled(m.GuildID) {
+	if m.Author == nil || m.Author.Bot || m.GuildID == "" || !config.GetXpGiveEnabled(m.GuildID) {
 		return
 	}
 
@@ -32,10 +25,9 @@ func HandleXpGive(s *discordgo.Session, m *discordgo.MessageCreate) {
 	}
 
 	controller := &controllers.LeaderboardController{}
-	levelingConfig := LevelingConfig{XpRate: 1.0}
 
 	// Get channel
-	channel, err := s.Channel(m.ChannelID)
+	channel, err := xpChannel(s, m.ChannelID)
 	if err != nil {
 		return
 	}
@@ -46,15 +38,14 @@ func HandleXpGive(s *discordgo.Session, m *discordgo.MessageCreate) {
 	}
 
 	// Find or create user
-	user, err := controller.FindUser(m.Author.ID, m.GuildID)
+	user, found, err := controller.FindUserStats(m.Author.ID, m.GuildID)
 	if err != nil {
-		if !leaderboardUserNotFound(err) {
-			return
-		}
-
-		xpPerMessage := rand.Intn(15) + 10
-		initialProgress := leveling.ProgressFromTotalXp(int(float64(xpPerMessage) * levelingConfig.XpRate))
-
+		sentry.CaptureException(err)
+		return
+	}
+	now := time.Now()
+	if !found {
+		initialProgress := leveling.ProgressFromTotalXp(leveling.RandomMessageXp())
 		err = controller.CreateUserRecord(controllers.UserCreate{
 			GuildID:         m.GuildID,
 			UserID:          m.Author.ID,
@@ -65,7 +56,7 @@ func HandleXpGive(s *discordgo.Session, m *discordgo.MessageCreate) {
 			Level:           initialProgress.Level,
 			Rank:            0,
 			NoXp:            false,
-			MessageLastSent: time.Now().Add(time.Minute).UnixMilli(),
+			MessageLastSent: now.Add(leveling.MessageCooldown).UnixMilli(),
 		}, m.GuildID)
 		if err != nil {
 			sentry.CaptureException(err)
@@ -73,55 +64,18 @@ func HandleXpGive(s *discordgo.Session, m *discordgo.MessageCreate) {
 		return
 	}
 
-	// Check if user has noXp flag
-	if leaderboardOptionalBool(user["noXp"]) {
+	if user.NoXp || user.MessageLastSent > now.UnixMilli() {
 		return
 	}
-
-	//Add a check to see if member has sent a message in the last minute
-	if processLastMessageSent(fmt.Sprint(user["messageLastSent"])) {
-		return
-	}
-
-	// Calculate XP
-	xpPerMessage := rand.Intn(15) + 10 // Random between 7-12
-	xpToAssign := float64(xpPerMessage) * levelingConfig.XpRate
-
-	// Get current user stats
-	currentLevel, err := leaderboardInt(user, "level")
-	if err != nil {
-		sentry.CaptureException(err)
-		return
-	}
-
-	currentXp, err := leaderboardInt(user, "xp")
-	if err != nil {
-		sentry.CaptureException(err)
-		return
-	}
-
-	totalXp, err := leaderboardInt(user, "totalXp")
-	if err != nil {
-		sentry.CaptureException(err)
-		return
-	}
-
-	messageCount, err := leaderboardInt(user, "messageCount")
-	if err != nil {
-		sentry.CaptureException(err)
-		return
-	}
-
-	change := leveling.ApplyXpDelta(currentLevel, currentXp, totalXp, int(xpToAssign))
-
+	change := leveling.ApplyXpDelta(user.TotalXp, leveling.RandomMessageXp())
 	err = controller.UpdateUserPoints(
 		m.Author.ID,
 		change.After.Level,
-		messageCount+1,
+		user.MessageCount+1,
 		change.After.CurrentXp,
 		change.After.TotalXp,
 		change.After.NextLevelXp,
-		time.Now().Add(time.Minute).UnixMilli(),
+		now.Add(leveling.MessageCooldown).UnixMilli(),
 		m.GuildID,
 	)
 	if err != nil {
@@ -129,13 +83,14 @@ func HandleXpGive(s *discordgo.Session, m *discordgo.MessageCreate) {
 		return
 	}
 
-	if change.After.Level > change.Before.Level {
+	if change.After.Level > user.Level {
 		content := fmt.Sprintf("Congrats <@%v>, you just advanced to TPC **level %v**!", m.Author.ID, change.After.Level)
 		_, err = s.ChannelMessageSend(m.ChannelID, content)
 		if err != nil {
 			sentry.CaptureException(err)
 		}
-
+	}
+	if change.After.Level != user.Level {
 		leveling.SyncRoleRewards(s, m.GuildID, m.Author.ID, controller, change.After.Level)
 	}
 }
@@ -147,7 +102,7 @@ func xpChannelAncestors(s *discordgo.Session, channel *discordgo.Channel) []*dis
 	var ancestors []*discordgo.Channel
 	current := channel
 	for i := 0; i < 2 && current != nil && current.ParentID != ""; i++ {
-		parent, err := s.Channel(current.ParentID)
+		parent, err := xpChannel(s, current.ParentID)
 		if err != nil || parent == nil {
 			break
 		}
@@ -157,62 +112,9 @@ func xpChannelAncestors(s *discordgo.Session, channel *discordgo.Channel) []*dis
 	return ancestors
 }
 
-func processLastMessageSent(m string) bool {
-	i, err := strconv.ParseInt(m, 10, 64)
-
-	if err != nil {
-		sentry.CaptureException(err)
+func xpChannel(s *discordgo.Session, id string) (*discordgo.Channel, error) {
+	if channel, err := s.State.Channel(id); err == nil && channel != nil {
+		return channel, nil
 	}
-
-	if i > time.Now().UnixMilli() {
-		return true
-	}
-	return false
-}
-
-func leaderboardInt(user map[string]interface{}, key string) (int, error) {
-	value, ok := user[key]
-	if !ok || value == nil {
-		return 0, fmt.Errorf("leaderboard field %q missing", key)
-	}
-
-	switch v := value.(type) {
-	case float64:
-		return int(v), nil
-	case int:
-		return v, nil
-	case int64:
-		return int(v), nil
-	case string:
-		i, err := strconv.Atoi(v)
-		if err != nil {
-			return 0, fmt.Errorf("leaderboard field %q is not numeric: %w", key, err)
-		}
-		return i, nil
-	default:
-		return 0, fmt.Errorf("leaderboard field %q has unsupported type %T", key, value)
-	}
-}
-
-func leaderboardOptionalBool(value interface{}) bool {
-	if value == nil {
-		return false
-	}
-
-	switch v := value.(type) {
-	case bool:
-		return v
-	case string:
-		parsed, err := strconv.ParseBool(v)
-		if err != nil {
-			return false
-		}
-		return parsed
-	default:
-		return false
-	}
-}
-
-func leaderboardUserNotFound(err error) bool {
-	return err != nil && strings.Contains(err.Error(), "404")
+	return s.Channel(id)
 }

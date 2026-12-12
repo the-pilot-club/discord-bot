@@ -1,1 +1,8 @@
 /configmaps
+.env
+*.env
+!example.env
+.git
+.github
+.idea
+bin

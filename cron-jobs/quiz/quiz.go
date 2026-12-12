@@ -112,6 +112,9 @@ func SendQuizAnswer(s *discordgo.Session) error {
 		},
 		awardXp: func(guildID, userID string, amount int) error {
 			_, err := leveling.AwardXp(s, controller, guildID, userID, amount)
+			if errors.Is(err, leveling.ErrXpDisabled) {
+				return nil
+			}
 			return err
 		},
 	})

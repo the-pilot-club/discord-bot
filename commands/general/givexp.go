@@ -1,6 +1,7 @@
 package general
 
 import (
+	"errors"
 	"fmt"
 	"strings"
 
@@ -22,7 +23,7 @@ func HandleRemoveXpCommand(s *discordgo.Session, i *discordgo.InteractionCreate)
 func handleXpAdjustmentCommand(s *discordgo.Session, i *discordgo.InteractionCreate, remove bool) {
 	err := s.InteractionRespond(i.Interaction, &discordgo.InteractionResponse{
 		Type: discordgo.InteractionResponseDeferredChannelMessageWithSource,
-		Data: &discordgo.InteractionResponseData{},
+		Data: &discordgo.InteractionResponseData{Flags: discordgo.MessageFlagsEphemeral},
 	})
 	if err != nil {
 		sentry.CaptureException(err)
@@ -45,32 +46,26 @@ func handleXpAdjustmentCommand(s *discordgo.Session, i *discordgo.InteractionCre
 		delta = -xpAmount
 	}
 	controller := &controllers.LeaderboardController{}
-	if remove {
-		_, found, err := controller.FindUserStats(targetUser.ID, i.GuildID)
-		if err != nil {
-			sentry.CaptureException(err)
-			editXpAdjustmentError(s, i, "XP Update Failed", "I couldn't fetch leaderboard data right now. Try again later.")
-			return
-		}
-
-		if !found {
-			editXpAdjustmentWarning(
-				s,
-				i,
-				"No XP Removed",
-				fmt.Sprintf("<@%s> does not have leaderboard data yet, so there is no XP to remove.", targetUser.ID),
-			)
-			return
-		}
-	}
-
 	change, err := leveling.AwardXp(s, controller, i.GuildID, targetUser.ID, delta)
+	if errors.Is(err, leveling.ErrXpDisabled) {
+		editXpAdjustmentWarning(s, i, "XP Not Updated", "This member has XP disabled.")
+		return
+	}
+	if errors.Is(err, leveling.ErrNoRecord) {
+		editXpAdjustmentWarning(s, i, "No XP Removed", "This member has no leaderboard XP to remove.")
+		return
+	}
 	if err != nil {
 		sentry.CaptureException(err)
 		editXpAdjustmentError(s, i, "XP Update Failed", "I couldn't update leaderboard data right now. Try again later.")
 		return
 	}
 
+	if change.After.Level > change.Before.Level {
+		if _, err := s.ChannelMessageSend(i.ChannelID, fmt.Sprintf("Congrats <@%s>, you just advanced to TPC **level %d**!", targetUser.ID, change.After.Level)); err != nil {
+			sentry.CaptureException(err)
+		}
+	}
 	editXpAdjustmentEmbed(s, i, buildXpAdjustmentEmbed(i, targetUser, change, false, remove))
 }
 
@@ -137,6 +132,10 @@ func buildXpAdjustmentEmbed(i *discordgo.InteractionCreate, targetUser *discordg
 		description = fmt.Sprintf("⚠️ %s XP was removed from <@%s> because that was their full available total.", formatXpAmount(abs(change.AppliedDelta)), targetUser.ID)
 	}
 
+	description += fmt.Sprintf("\n%s total XP • Level %d • %d/%d XP to next level", formatXpAmount(change.After.TotalXp), change.After.Level, change.After.CurrentXp, change.After.NextLevelXp)
+	if change.Before.Level != change.After.Level {
+		description += fmt.Sprintf("\nLevel changed: %d → %d", change.Before.Level, change.After.Level)
+	}
 	return &discordgo.MessageEmbed{
 		Description: description,
 		Color:       tpcEmbedColor,

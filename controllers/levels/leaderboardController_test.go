@@ -1,6 +1,7 @@
 package controllers
 
 import (
+	"encoding/json"
 	"strings"
 	"testing"
 )
@@ -33,5 +34,27 @@ func TestParseUserStatsRequiresProgressFields(t *testing.T) {
 	}
 	if !strings.Contains(err.Error(), `"totalXp"`) {
 		t.Fatalf("parseUserStats error did not identify totalXp: %v", err)
+	}
+}
+
+func TestLeaderboardUserDecode(t *testing.T) {
+	cases := map[string]int64{
+		`{"messageLastSent":"1733140000000","level":3,"totalXp":500}`: 1733140000000,
+		`{"messageLastSent":1733140000000,"level":3,"totalXp":500}`:   1733140000000,
+		`{"messageLastSent":null,"level":null,"totalXp":500}`:         0,
+		`{"totalXp":500}`: 0,
+	}
+	for in, want := range cases {
+		var raw map[string]interface{}
+		if err := json.Unmarshal([]byte(in), &raw); err != nil {
+			t.Fatalf("%s: %v", in, err)
+		}
+		u, err := parseUserStats(raw)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if u.MessageLastSent != want || u.TotalXp != 500 {
+			t.Errorf("%s: got %+v", in, u)
+		}
 	}
 }
