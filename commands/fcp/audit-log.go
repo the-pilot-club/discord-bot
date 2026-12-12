@@ -1,136 +1,122 @@
 package fcp
 
 import (
+	"bytes"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"net/http"
+	"strings"
 	"time"
 
 	"github.com/bwmarrin/discordgo"
 	"github.com/getsentry/sentry-go"
 	"github.com/the-pilot-club/tpcgo"
+
+	"tpc-discord-bot/internal/interaction"
 )
 
 func AddAuditLogCommand(s *discordgo.Session, i *discordgo.InteractionCreate) {
 
-	o1 := i.ApplicationCommandData().Options[0]
-	o2 := i.ApplicationCommandData().Options[1]
-	u := o1.UserValue(nil)
-	e := o2.StringValue()
+	if err := s.InteractionRespond(i.Interaction, &discordgo.InteractionResponse{
+		Type: discordgo.InteractionResponseDeferredChannelMessageWithSource,
+		Data: &discordgo.InteractionResponseData{Flags: discordgo.MessageFlagsEphemeral},
+	}); err != nil {
+		sentry.CaptureException(err)
+		return
+	}
+	fail := func(err error) {
+		interaction.EditFailure(s, i, err, "FlightCrew could not confirm the audit entry. Check the member’s log before retrying.")
+	}
+	options := i.ApplicationCommandData().Options
+	if i.Member == nil || i.Member.User == nil || len(options) != 2 ||
+		options[0] == nil || options[1] == nil ||
+		options[0].Type != discordgo.ApplicationCommandOptionUser || options[1].Type != discordgo.ApplicationCommandOptionString ||
+		strings.TrimSpace(options[1].StringValue()) == "" {
+		msg := "Choose a member and enter a non-empty audit note."
+		if _, err := s.InteractionResponseEdit(i.Interaction, &discordgo.WebhookEdit{Content: &msg}); err != nil {
+			sentry.CaptureException(err)
+		}
+		return
+	}
+	u := options[0].UserValue(nil)
 	m, err := s.GuildMember(i.GuildID, u.ID)
 	if err != nil {
-		sentry.CaptureException(err)
+		fail(err)
 		return
 	}
-
 	fs, err := FCPSession()
 	if err != nil {
-		fmt.Println(err)
-		sentry.CaptureException(err)
+		fail(err)
 		return
 	}
-	re, err := fs.PostAuditLogEntry(u.ID, tpcgo.AuditLogEntry{
-		UserId:      u.ID,
-		SubmittedBy: i.Member.User.ID,
-		Text:        e,
+	entry := tpcgo.AuditLogEntry{UserId: u.ID, SubmittedBy: i.Member.User.ID, Text: options[1].StringValue()}
+	err = submitAuditEntry(tpcgo.EndpointFCP(fs.FCPSession.Environment), fs.FCPSession.ApiKey, entry, func() error {
+		_, err := fs.AddFCPUser(&tpcgo.FCPUserAdd{UserID: u.ID})
+		return err
 	})
 	if err != nil {
-		if errors.Is(err, tpcgo.ErrBadForm) {
-			v, ferr := fs.AddFCPUser(&tpcgo.FCPUserAdd{UserID: u.ID})
-			if ferr != nil {
-				sentry.CaptureException(err)
-				return
-			}
-			if v != nil {
-				_, ferr := fs.PostAuditLogEntry(u.ID, tpcgo.AuditLogEntry{
-					UserId:      u.ID,
-					SubmittedBy: i.Member.User.ID,
-					Text:        e,
-				})
-				if ferr != nil {
-					sentry.CaptureException(err)
-					return
-				}
-				response := &discordgo.InteractionResponse{
-					Type: discordgo.InteractionResponseChannelMessageWithSource,
-					Data: &discordgo.InteractionResponseData{
-						Embeds: []*discordgo.MessageEmbed{
-							{
-								Author: &discordgo.MessageEmbedAuthor{
-									Name: fmt.Sprintf("%s", func() string {
-										if m.Nick != "" {
-											return m.Nick
-										} else {
-											return m.User.Username
-										}
-									}()),
-									IconURL: m.User.AvatarURL(""),
-								},
-								Description: fmt.Sprintf("Audit log submitted for %s", func() string {
-									if m.Nick != "" {
-										return m.Nick
-									} else {
-										return m.User.Username
-									}
-								}()),
-								Color: 3651327,
-								Footer: &discordgo.MessageEmbedFooter{
-									Text:    "Made by TPC Tech Team",
-									IconURL: "https://static1.squarespace.com/static/614689d3918044012d2ac1b4/t/616ff36761fabc72642806e3/1634726781251/TPC_FullColor_TransparentBg_1280x1024_72dpi.png",
-								},
-								Timestamp: time.Now().Format(time.RFC3339),
-							},
-						},
-					},
-				}
-				err = s.InteractionRespond(i.Interaction, response)
-				if err != nil {
-					sentry.CaptureException(err)
-					return
-				}
-			}
-			return
-		}
-		fmt.Println(err)
-		sentry.CaptureException(err)
+		fail(err)
 		return
 	}
-	fmt.Println(re)
+	name := m.Nick
+	if name == "" {
+		name = m.User.Username
+	}
+	embed := &discordgo.MessageEmbed{
+		Author:      &discordgo.MessageEmbedAuthor{Name: name, IconURL: m.User.AvatarURL("")},
+		Description: fmt.Sprintf("Audit log submitted for %s", name), Color: 3651327,
+		Footer:    &discordgo.MessageEmbedFooter{Text: "Made by TPC Tech Team"},
+		Timestamp: time.Now().Format(time.RFC3339),
+	}
+	if _, err = s.InteractionResponseEdit(i.Interaction, &discordgo.WebhookEdit{Embeds: &[]*discordgo.MessageEmbed{embed}}); err != nil {
+		sentry.CaptureException(err)
+	}
+}
 
-	response := &discordgo.InteractionResponse{
-		Type: discordgo.InteractionResponseChannelMessageWithSource,
-		Data: &discordgo.InteractionResponseData{
-			Embeds: []*discordgo.MessageEmbed{
-				{
-					Author: &discordgo.MessageEmbedAuthor{
-						Name: fmt.Sprintf("%s", func() string {
-							if m.Nick != "" {
-								return m.Nick
-							} else {
-								return m.User.Username
-							}
-						}()),
-						IconURL: m.User.AvatarURL(""),
-					},
-					Description: fmt.Sprintf("Audit log submitted for %s", func() string {
-						if m.Nick != "" {
-							return m.Nick
-						} else {
-							return m.User.Username
-						}
-					}()),
-					Color: 3651327,
-					Footer: &discordgo.MessageEmbedFooter{
-						Text:    "Made by TPC Tech Team",
-						IconURL: "https://static1.squarespace.com/static/614689d3918044012d2ac1b4/t/616ff36761fabc72642806e3/1634726781251/TPC_FullColor_TransparentBg_1280x1024_72dpi.png",
-					},
-					Timestamp: time.Now().Format(time.RFC3339),
-				},
-			},
-		},
+// tpcgo v0.1.2 still posts to the retired /users/find/{id}/audit-logs/new route.
+func submitAuditEntry(baseURL, token string, entry tpcgo.AuditLogEntry, createMember func() error) error {
+	if token == "" {
+		return tpcgo.ErrNoKeyError
 	}
-	err = s.InteractionRespond(i.Interaction, response)
+	body, err := json.Marshal(entry)
 	if err != nil {
-		sentry.CaptureException(err)
-		return
+		return err
+	}
+	client := &http.Client{Timeout: 10 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
+	for {
+		req, err := http.NewRequest(http.MethodPost, baseURL+"/users/audit-logs/new", bytes.NewReader(body))
+		if err != nil {
+			return err
+		}
+		req.Header.Set("Authorization", token)
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("Accept", "application/json")
+		resp, err := client.Do(req)
+		if err != nil {
+			return err
+		}
+		var result struct {
+			Entry  tpcgo.AuditLogEntry        `json:"entry"`
+			Errors map[string]json.RawMessage `json:"errors"`
+		}
+		decodeErr := json.NewDecoder(resp.Body).Decode(&result)
+		resp.Body.Close()
+		if resp.StatusCode == http.StatusCreated {
+			if decodeErr != nil || result.Entry != entry {
+				return errors.New("FlightCrew returned an unconfirmed audit entry")
+			}
+			return nil
+		}
+		// Never replay an ambiguous write or create a member for an invalid submitter.
+		if createMember != nil && resp.StatusCode == http.StatusUnprocessableEntity &&
+			decodeErr == nil && len(result.Errors) == 1 && result.Errors["user_id"] != nil {
+			if err := createMember(); err != nil {
+				return err
+			}
+			createMember = nil
+			continue
+		}
+		return fmt.Errorf("FlightCrew audit entry failed with HTTP %d", resp.StatusCode)
 	}
 }

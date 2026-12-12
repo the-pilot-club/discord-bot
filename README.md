@@ -44,7 +44,15 @@ Scheduled jobs run as one-shot commands from the cron binary:
 go run ./cmd/cron <event-reminder|airac-reminder|quiz-question|quiz-answer>
 ```
 
-Your bot is now running! 
+### Daily quiz scheduling
+
+The container starts `bin/bot`. Run `bin/cron` separately by overriding the container entrypoint. Passing job names to the bot alone will not schedule them.
+
+1. Wait for the backend to rotate the active question into the previous slot. In CoreAPI Go, the scheduler uses 14:15 in its process timezone. Verify the deployed scheduler and timezone before setting job times.
+2. Run `bin/cron quiz-answer`. It reads `/quiz/current` (the previous question), awards XP and clears shared responses.
+3. After the answer job succeeds, run `bin/cron quiz-question`. It reads `/quiz/next` (the active question) and records the Discord message ID.
+
+For a first run with no previous round, start with the question. Do not run the answer job immediately after posting a question. Wait for the next rotation. Prevent overlapping jobs and check awards and response state before retrying a failed answer job, since writes can partially succeed.
 
 Should any developer wish to use the TPC Development Discord Server to test their bot, please reach out to any of the developers of TPC and they can invite you.
 

@@ -2,11 +2,14 @@ package vatsim
 
 import (
 	"fmt"
+	"strings"
+
 	"github.com/bwmarrin/discordgo"
 	"github.com/getsentry/sentry-go"
 	"github.com/the-pilot-club/tpcgo"
-	"strings"
+
 	"tpc-discord-bot/internal/config"
+	"tpc-discord-bot/internal/interaction"
 )
 
 func VATSIMSession() (session *tpcgo.Session, err error) {
@@ -38,8 +41,8 @@ func GetOnlineMembers(s *discordgo.Session, i *discordgo.InteractionCreate) {
 	//data, err := controller.GetDataFeed()
 	data, err := v.GetVatsimDataFeed()
 	if err != nil {
-		sentry.CaptureException(err)
-		panic(err)
+		interaction.Fail(s, i, err, "Could not load VATSIM data.")
+		return
 	}
 
 	for _, v := range data.Pilots {

@@ -3,6 +3,7 @@ package controllers
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"math/rand"
@@ -17,6 +18,8 @@ import (
 )
 
 type LeaderboardController struct{}
+
+var ErrNotFound = errors.New("leaderboard resource not found")
 
 var leaderboardClient = &http.Client{Timeout: 10 * time.Second}
 
@@ -65,7 +68,7 @@ func (c *LeaderboardController) FindUser(id string, guildId string) (map[string]
 func (c *LeaderboardController) FindUserStats(id, guildID string) (*UserStats, bool, error) {
 	user, err := c.FindUser(id, guildID)
 	if err != nil {
-		if strings.Contains(err.Error(), "404") {
+		if errors.Is(err, ErrNotFound) {
 			return nil, false, nil
 		}
 		return nil, false, err
@@ -297,6 +300,9 @@ func (c *LeaderboardController) sendRequest(method, url string, body interface{}
 
 	if resp.StatusCode >= 400 {
 		closeResponseBody(resp)
+		if resp.StatusCode == http.StatusNotFound {
+			return nil, ErrNotFound
+		}
 		return nil, fmt.Errorf("request failed with status: %d", resp.StatusCode)
 	}
 

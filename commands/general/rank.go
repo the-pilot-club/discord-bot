@@ -3,7 +3,6 @@ package general
 import (
 	"fmt"
 	"strconv"
-	"strings"
 
 	"github.com/bwmarrin/discordgo"
 	"github.com/getsentry/sentry-go"
@@ -56,7 +55,7 @@ func HandleRankCommand(s *discordgo.Session, i *discordgo.InteractionCreate) {
 	controller := &controllers.LeaderboardController{}
 	userData, err := controller.FindUser(targetUser.ID, i.GuildID)
 	if err != nil {
-		if !strings.Contains(err.Error(), "404") {
+		if !leaderboardUserNotFound(err) {
 			sentry.CaptureException(err)
 			editRankError(s, i, "I couldn't fetch leaderboard data right now. Try again later.")
 			return

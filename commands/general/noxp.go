@@ -33,6 +33,8 @@ func HandleSetUserNoXpCommand(s *discordgo.Session, i *discordgo.InteractionCrea
 		return
 	}
 
+	unlock := leveling.LockMemberXP(i.GuildID, targetUser.ID)
+	defer unlock()
 	controller := &controllers.LeaderboardController{}
 	userData, err := controller.FindUser(targetUser.ID, i.GuildID)
 	userExists := err == nil

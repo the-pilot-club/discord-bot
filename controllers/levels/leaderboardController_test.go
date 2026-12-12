@@ -2,8 +2,13 @@ package controllers
 
 import (
 	"encoding/json"
+	"errors"
+	"net/http"
+	"net/http/httptest"
+	"strconv"
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestParseUserStats(t *testing.T) {
@@ -56,5 +61,35 @@ func TestLeaderboardUserDecode(t *testing.T) {
 		if u.MessageLastSent != want || u.TotalXp != 500 {
 			t.Errorf("%s: got %+v", in, u)
 		}
+	}
+}
+
+func TestLookupErrorContaining404IsNotMissingMember(t *testing.T) {
+	_, found, err := (&LeaderboardController{}).FindUserStats("member", "missing-guild-404")
+	if err == nil || found {
+		t.Fatalf("configuration failure treated as missing member: found=%v err=%v", found, err)
+	}
+}
+
+func TestLeaderboardHTTPFailures(t *testing.T) {
+	old := leaderboardClient
+	t.Cleanup(func() { leaderboardClient = old })
+	leaderboardClient = &http.Client{Timeout: 100 * time.Millisecond}
+	t.Setenv("INTERNAL_API_KEY", "fake")
+	for _, code := range []int{401, 403, 404, 429, 500, 503, 504, 0} {
+		t.Run(strconv.Itoa(code), func(t *testing.T) {
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if code == 0 {
+					<-r.Context().Done()
+					return
+				}
+				w.WriteHeader(code)
+			}))
+			defer server.Close()
+			_, err := (&LeaderboardController{}).sendRequest("GET", server.URL+"/404", nil, "test")
+			if err == nil || errors.Is(err, ErrNotFound) != (code == 404) {
+				t.Fatalf("status %d: %v", code, err)
+			}
+		})
 	}
 }

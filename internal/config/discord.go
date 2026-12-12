@@ -7,6 +7,7 @@ import (
 	"os"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/bwmarrin/discordgo"
@@ -22,7 +23,15 @@ var SentryDSN = os.Getenv("SENTRY_DSN")
 var Env = os.Getenv("GO_ENV")
 var ConfigPath = os.Getenv("CONFIG_PATH")
 var NinjaApiKey = os.Getenv("NINJA_API_KEY")
-var FCPToken = os.Getenv("FCP_TOKEN")
+var FCPToken = fcpAuthorization(os.Getenv("FCP_TOKEN"))
+
+func fcpAuthorization(token string) string {
+	token = strings.TrimSpace(token)
+	if token == "" || strings.HasPrefix(strings.ToLower(token), "bearer ") {
+		return token
+	}
+	return "Bearer " + token
+}
 
 // FCPEnv selects the FCP deployment ("production" or "beta"). tpcgo returns an
 // empty base URL for any other value, so default to production when unset.
@@ -127,11 +136,11 @@ type RoleReward struct {
 var Cfg ServerConfig
 
 func GetXpGiveEnabled(id string) bool {
-	cfg := configs[id]
+	cfg := configSnapshot()[id]
 	return cfg.XpGiveEnabled
 }
 func EventRemindersEnabled(id string) bool {
-	cfg := configs[id]
+	cfg := configSnapshot()[id]
 	return cfg.EventReminders
 }
 
@@ -195,10 +204,24 @@ func LoadServerConfig(configPath string) (*ServerConfig, error) {
 }
 
 var configs = LoadAllServerConfigOrPanic(ConfigPath)
+var configMu sync.RWMutex
+
+// A published map is immutable. Reloads replace the entire snapshot.
+func configSnapshot() map[string]ServerConfig {
+	configMu.RLock()
+	defer configMu.RUnlock()
+	return configs
+}
+func replaceConfigs(next map[string]ServerConfig) {
+	configMu.Lock()
+	defer configMu.Unlock()
+	configs = next
+}
 
 // AllGuildIDs returns the IDs of every guild that has a server config loaded.
 // This lets cron jobs enumerate configured guilds without an open gateway session.
 func AllGuildIDs() []string {
+	configs := configSnapshot()
 	ids := make([]string, 0, len(configs))
 	for id := range configs {
 		ids = append(ids, id)
@@ -212,7 +235,7 @@ func IntervalReloadConfigs() {
 		time.Sleep(5 * time.Minute)
 		log.Print("Reloading server configs")
 		if cfgs := LoadAllServerConfigOrPanic(ConfigPath); len(cfgs) > 0 {
-			configs = cfgs
+			replaceConfigs(cfgs)
 		} else {
 			log.Print("Config reload failed, keeping previous configs")
 		}
@@ -220,7 +243,7 @@ func IntervalReloadConfigs() {
 }
 
 func GetServerConfig(id string) *ServerConfig {
-	cfg, ok := configs[id]
+	cfg, ok := configSnapshot()[id]
 	if !ok {
 		return nil
 	}
@@ -228,7 +251,7 @@ func GetServerConfig(id string) *ServerConfig {
 }
 
 func GetRoleId(id string, name string) string {
-	cfg := configs[id]
+	cfg := configSnapshot()[id]
 	var RoleId string
 	for i := 0; i < len(cfg.Roles); i++ {
 		if cfg.Roles[i].Name == name {
@@ -239,7 +262,7 @@ func GetRoleId(id string, name string) string {
 }
 
 func GetChannelId(id string, name string) string {
-	cfg := configs[id]
+	cfg := configSnapshot()[id]
 	var ChannelId string
 	for i := 0; i < len(cfg.Channels); i++ {
 		if cfg.Channels[i].Name == name {
@@ -250,7 +273,7 @@ func GetChannelId(id string, name string) string {
 }
 
 func GetEmojiId(id string, name string) string {
-	cfg := configs[id]
+	cfg := configSnapshot()[id]
 	var EmojiId string
 	for i := 0; i < len(cfg.Emojis); i++ {
 		if cfg.Emojis[i].Name == name {
@@ -261,7 +284,7 @@ func GetEmojiId(id string, name string) string {
 }
 
 func GetRoleRewards(id string) []RoleReward {
-	cfg, exists := configs[id]
+	cfg, exists := configSnapshot()[id]
 	if !exists {
 		return nil
 	}
@@ -269,7 +292,7 @@ func GetRoleRewards(id string) []RoleReward {
 }
 
 func GetBaseUrl(id string, name string) string {
-	cfg := configs[id]
+	cfg := configSnapshot()[id]
 	var BaseUrl string
 	for i := 0; i < len(cfg.BaseUrl); i++ {
 		if cfg.BaseUrl[i].Name == name {
@@ -292,7 +315,7 @@ func ValidXpChannel(guildID string, channel *discordgo.Channel, ancestors ...*di
 		return false
 	}
 
-	cfg := configs[guildID]
+	cfg := configSnapshot()[guildID]
 
 	for _, ch := range append([]*discordgo.Channel{channel}, ancestors...) {
 		if ch == nil {
@@ -346,11 +369,11 @@ func normalizeChannelName(name string) string {
 }
 
 func GetRatingsRoles(id string) []RatingRolesConfig {
-	Cfg, _ := configs[id]
+	Cfg, _ := configSnapshot()[id]
 	return Cfg.RatingRoles
 }
 
 func GetPilotRatingsRoles(id string) []RatingRolesConfig {
-	Cfg, _ := configs[id]
+	Cfg, _ := configSnapshot()[id]
 	return Cfg.PilotRoles
 }

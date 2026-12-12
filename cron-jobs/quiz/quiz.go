@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"log"
 	"strings"
+	"unicode/utf8"
 
 	"github.com/bwmarrin/discordgo"
 	"github.com/the-pilot-club/tpcgo"
@@ -112,9 +113,6 @@ func SendQuizAnswer(s *discordgo.Session) error {
 		},
 		awardXp: func(guildID, userID string, amount int) error {
 			_, err := leveling.AwardXp(s, controller, guildID, userID, amount)
-			if errors.Is(err, leveling.ErrXpDisabled) {
-				return nil
-			}
 			return err
 		},
 	})
@@ -131,14 +129,8 @@ func sendQuizAnswer(deps quizAnswerDependencies) error {
 	}
 
 	ans := strings.ToUpper(strings.TrimSpace(q.CorrectAnswer))
-	users, err := deps.quizClient.GetQuizUserResponses(q.ID, ans)
-	if err != nil {
-		log.Printf("GetQuizUserResponses failed (questionID=%s, ans=%q): %v", q.ID, ans, err)
-		return fmt.Errorf("get quiz user responses: %w", err)
-	}
-
 	var header string
-	switch q.CorrectAnswer {
+	switch ans {
 	case "A":
 		header = "<:training_team:895480894901592074> The correct answer is ||🇦 " + q.OptionA + "||"
 	case "B":
@@ -146,19 +138,27 @@ func sendQuizAnswer(deps quizAnswerDependencies) error {
 	case "C":
 		header = "<:training_team:895480894901592074> The correct answer is ||🇨 " + q.OptionC + "||"
 	default:
-		header = "<:training_team:895480894901592074> The correct answer is unavailable."
+		return errors.New("invalid quiz answer: expected A, B or C")
 	}
 
+	users, err := deps.quizClient.GetQuizUserResponses(q.ID, ans)
+	if err != nil {
+		log.Printf("GetQuizUserResponses failed (questionID=%s, ans=%q): %v", q.ID, ans, err)
+		return fmt.Errorf("get quiz user responses: %w", err)
+	}
+
+	seen := make(map[string]bool)
 	winnerIDs := make([]string, 0, len(users))
 	for _, u := range users {
-		if u != nil && u.User != nil && u.User.User != nil && u.User.User.ID != "" {
+		if u != nil && u.User != nil && u.User.User != nil && u.User.User.ID != "" && !seen[u.User.User.ID] {
+			seen[u.User.User.ID] = true
 			winnerIDs = append(winnerIDs, u.User.User.ID)
 		}
 	}
-	answerText := buildAnswerText(header, winnerIDs)
 
 	var errs []error
 	for _, guildID := range deps.guildIDs {
+		var awarded []string
 		for _, userID := range winnerIDs {
 			member, err := deps.discord.GuildMember(guildID, userID)
 			if err != nil {
@@ -175,18 +175,41 @@ func sendQuizAnswer(deps quizAnswerDependencies) error {
 			}
 
 			if err := deps.awardXp(guildID, userID, quizCorrectXp); err != nil {
+				if errors.Is(err, leveling.ErrXpDisabled) {
+					continue
+				}
 				log.Printf("failed to award quiz XP to user %s in guild %s: %v", userID, guildID, err)
 				errs = append(errs, fmt.Errorf("award quiz XP to user %s in guild %s: %w", userID, guildID, err))
+				continue
 			}
+			awarded = append(awarded, userID)
 		}
 
 		channelID := deps.quizChannelID(guildID)
 		if channelID == "" {
 			continue
 		}
-		if _, err := deps.discord.ChannelMessageSend(channelID, answerText); err != nil {
-			log.Printf("failed to send quiz answer to guild %s: %v", guildID, err)
-			errs = append(errs, fmt.Errorf("send quiz answer to guild %s: %w", guildID, err))
+		answerText := buildAnswerText(header, awarded)
+		if len(awarded) == 0 && len(winnerIDs) > 0 {
+			answerText = header + "\n\nNo XP was awarded in this server."
+		}
+		for len(answerText) > 0 {
+			chunk := answerText
+			if len(chunk) > 2000 {
+				end := strings.LastIndexByte(chunk[:2000], '\n')
+				if end <= 0 {
+					end = 2000
+					for !utf8.RuneStart(chunk[end]) {
+						end--
+					}
+				}
+				chunk = answerText[:end]
+			}
+			answerText = strings.TrimPrefix(answerText[len(chunk):], "\n")
+			if _, err := deps.discord.ChannelMessageSend(channelID, chunk); err != nil {
+				log.Printf("failed to send quiz answer to guild %s: %v", guildID, err)
+				errs = append(errs, fmt.Errorf("send quiz answer to guild %s: %w", guildID, err))
+			}
 		}
 	}
 

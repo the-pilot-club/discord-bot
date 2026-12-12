@@ -22,6 +22,10 @@ func ResetGiveaway(s *discordgo.Session, i *discordgo.InteractionCreate) {
 		return
 	}
 
+	if i.Member == nil || i.Member.Permissions&discordgo.PermissionAdministrator == 0 {
+		editGiveawayText(s, i, "Only administrators can reset a giveaway.")
+		return
+	}
 	roleID := config.GetRoleId(i.GuildID, "Giveaway")
 	if roleID == "" {
 		editGiveawayText(s, i, "The Giveaway role is not configured for this server.")

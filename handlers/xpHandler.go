@@ -37,6 +37,8 @@ func HandleXpGive(s *discordgo.Session, m *discordgo.MessageCreate) {
 		return
 	}
 
+	unlock := leveling.LockMemberXP(m.GuildID, m.Author.ID)
+	defer unlock()
 	// Find or create user
 	user, found, err := controller.FindUserStats(m.Author.ID, m.GuildID)
 	if err != nil {

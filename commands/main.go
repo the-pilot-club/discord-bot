@@ -201,8 +201,9 @@ var (
 			DefaultMemberPermissions: &AdminPerms,
 		},
 		{
-			Name:        "reset-giveaway",
-			Description: "Removes the giveaway roles from the users who have it",
+			Name:                     "reset-giveaway",
+			DefaultMemberPermissions: &AdminPerms,
+			Description:              "Removes the giveaway roles from the users who have it",
 		},
 		// Levels
 		{
@@ -405,5 +406,3 @@ var (
 		},
 	}
 )
-
-func init() { flag.Parse() }

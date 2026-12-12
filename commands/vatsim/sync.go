@@ -3,11 +3,15 @@ package vatsim
 import (
 	"context"
 	"fmt"
+	"strings"
+	"time"
+
 	"github.com/bwmarrin/discordgo"
 	"github.com/carlmjohnson/requests"
 	"github.com/getsentry/sentry-go"
-	"strings"
+
 	"tpc-discord-bot/internal/config"
+	"tpc-discord-bot/internal/interaction"
 )
 
 type CidResponse struct {
@@ -20,79 +24,58 @@ type V2Response struct {
 	PilotRating int `json:"pilotrating"`
 }
 
-var Cid CidResponse
-var Ratings V2Response
-
-func getCID(s *discordgo.Session, i *discordgo.InteractionCreate) {
-
-	err := requests.
-		URL("https://api.vatsim.net").
-		Pathf("/v2/members/discord/%s", i.Member.User.ID).
-		CheckStatus(200).
-		ToJSON(&Cid).
-		Fetch(context.Background())
-
-	if requests.HasStatusErr(err, 404) {
-		s.InteractionRespond(i.Interaction, &discordgo.InteractionResponse{
-			Type: discordgo.InteractionResponseChannelMessageWithSource,
-			Data: &discordgo.InteractionResponseData{
-				Content: "Please connect your VATSIM account to the VATSIM Community Hub!",
-				Components: []discordgo.MessageComponent{
-					discordgo.ActionsRow{
-						Components: []discordgo.MessageComponent{
-							discordgo.Button{
-								URL:   "https://community.vatsim.net",
-								Label: "Connect my Account!",
-								Style: discordgo.LinkButton,
-							},
-						},
-					},
-				},
-				Flags: discordgo.MessageFlagsEphemeral,
-			},
-		})
-		return
-	} else if err != nil {
-		s.InteractionRespond(i.Interaction, &discordgo.InteractionResponse{
-			Type: discordgo.InteractionResponseChannelMessageWithSource,
-			Data: &discordgo.InteractionResponseData{
-				Content: "This operation could not be completed. Please contact a developer via the support channel. \n\n reference: sync-discord-id",
-				Flags:   discordgo.MessageFlagsEphemeral,
-			},
-		})
-		sentry.CaptureException(err)
-		return
+func lookupCID(ctx context.Context, userID string) (string, error) {
+	var cid CidResponse
+	err := requests.URL("https://api.vatsim.net").Pathf("/v2/members/discord/%s", userID).CheckStatus(200).ToJSON(&cid).Fetch(ctx)
+	if err == nil && cid.UserId == "" {
+		err = fmt.Errorf("missing VATSIM ID")
 	}
-	return
+	return cid.UserId, err
 }
 
-func getRatings(s *discordgo.Session, i *discordgo.InteractionCreate) {
-	err := requests.
-		URL("https://api.vatsim.net").
-		Pathf("/v2/members/%s", Cid.UserId).
-		ToJSON(&Ratings).
-		CheckStatus(200).
-		Fetch(context.Background())
-
-	if err != nil {
-		s.InteractionRespond(i.Interaction, &discordgo.InteractionResponse{
-			Type: discordgo.InteractionResponseChannelMessageWithSource,
-			Data: &discordgo.InteractionResponseData{
-				Content: "This operation could not be completed. Please contact a developer via the support channel. \n\n reference: sync-vatsim-ratings",
-				Flags:   discordgo.MessageFlagsEphemeral,
-			},
-		})
-		fmt.Println(err)
-		sentry.CaptureException(err)
-		return
+func vatsimLookup(s *discordgo.Session, i *discordgo.InteractionCreate, stats bool, target any) bool {
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	user := i.User
+	if i.Member != nil {
+		user = i.Member.User
 	}
-	return
-
+	if user == nil {
+		return false
+	}
+	if err := s.InteractionRespond(i.Interaction, &discordgo.InteractionResponse{Type: discordgo.InteractionResponseDeferredChannelMessageWithSource, Data: &discordgo.InteractionResponseData{Flags: discordgo.MessageFlagsEphemeral}}); err != nil {
+		sentry.CaptureException(err)
+		return false
+	}
+	id, err := lookupCID(ctx, user.ID)
+	if requests.HasStatusErr(err, 404) {
+		msg := "Please connect your VATSIM account to the VATSIM Community Hub!"
+		buttons := []discordgo.MessageComponent{discordgo.ActionsRow{Components: []discordgo.MessageComponent{discordgo.Button{URL: "https://community.vatsim.net", Label: "Connect my Account!", Style: discordgo.LinkButton}}}}
+		_, err = s.InteractionResponseEdit(i.Interaction, &discordgo.WebhookEdit{Content: &msg, Components: &buttons})
+		if err != nil {
+			sentry.CaptureException(err)
+		}
+		return false
+	}
+	if err == nil {
+		path := "/v2/members/%s"
+		if stats {
+			path += "/stats"
+		}
+		err = requests.URL("https://api.vatsim.net").Pathf(path, id).CheckStatus(200).ToJSON(target).Fetch(ctx)
+	}
+	if err != nil {
+		interaction.EditFailure(s, i, err, "Could not fetch VATSIM data. Please try again later.")
+		return false
+	}
+	return true
 }
 
 func SyncCommand(s *discordgo.Session, i *discordgo.InteractionCreate) {
-	getCID(s, i)
-	getRatings(s, i)
+	var ratings V2Response
+	if !vatsimLookup(s, i, false, &ratings) {
+		return
+	}
 
 	ratingRoles := config.GetRatingsRoles(i.GuildID)
 	pilotRatingRoles := config.GetPilotRatingsRoles(i.GuildID)
@@ -110,7 +93,7 @@ func SyncCommand(s *discordgo.Session, i *discordgo.InteractionCreate) {
 		if CurrentRoles[v.Id] == v.Id {
 			delete(CurrentRoles, v.Id)
 		}
-		if Ratings.Rating == v.RatingValue {
+		if ratings.Rating == v.RatingValue {
 			CurrentRoles[v.Id] = v.Id
 			role := fmt.Sprintf("<@&%s>", v.Id)
 			rolesEmbed = append(rolesEmbed, role)
@@ -120,13 +103,13 @@ func SyncCommand(s *discordgo.Session, i *discordgo.InteractionCreate) {
 		if CurrentRoles[v.Id] == v.Id {
 			delete(CurrentRoles, v.Id)
 		}
-		if Ratings.PilotRating == v.RatingValue {
+		if ratings.PilotRating == v.RatingValue {
 			CurrentRoles[v.Id] = v.Id
 			role := fmt.Sprintf("<@&%s>", v.Id)
 			rolesEmbed = append(rolesEmbed, role)
 		}
 	}
-	if Ratings.Rating > 1 && Ratings.Rating < 12 {
+	if ratings.Rating > 1 && ratings.Rating < 12 {
 		CurrentRoles[atcRole] = atcRole
 		role := fmt.Sprintf("<@&%s>", atcRole)
 		rolesEmbed = append(rolesEmbed, role)
@@ -140,7 +123,7 @@ func SyncCommand(s *discordgo.Session, i *discordgo.InteractionCreate) {
 		Roles: newRoles,
 	})
 	if err != nil {
-		sentry.CaptureException(err)
+		interaction.EditFailure(s, i, err, "Could not update your VATSIM roles.")
 		return
 	}
 
@@ -158,16 +141,8 @@ func SyncCommand(s *discordgo.Session, i *discordgo.InteractionCreate) {
 		},
 	}
 
-	err = s.InteractionRespond(i.Interaction, &discordgo.InteractionResponse{
-		Type: discordgo.InteractionResponseChannelMessageWithSource,
-		Data: &discordgo.InteractionResponseData{
-			Embeds: []*discordgo.MessageEmbed{
-				&embed,
-			},
-		},
-	})
+	_, err = s.InteractionResponseEdit(i.Interaction, &discordgo.WebhookEdit{Embeds: &[]*discordgo.MessageEmbed{&embed}})
 	if err != nil {
 		sentry.CaptureException(err)
-		return
 	}
 }

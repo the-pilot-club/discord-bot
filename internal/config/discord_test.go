@@ -84,3 +84,31 @@ func TestSkipBrokenConfigs(t *testing.T) {
 		t.Fatalf("%v %v", cfgs, err)
 	}
 }
+
+func TestFCPAuthorization(t *testing.T) {
+	for input, want := range map[string]string{"": "", "  secret  ": "Bearer secret", "Bearer secret": "Bearer secret", "bearer secret": "bearer secret"} {
+		if got := fcpAuthorization(input); got != want {
+			t.Errorf("got %q, want %q", got, want)
+		}
+	}
+}
+
+func TestConcurrentConfigReload(t *testing.T) {
+	previous := configSnapshot()
+	defer replaceConfigs(previous)
+	next := map[string]ServerConfig{"g": {XpGiveEnabled: true}}
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		for range 1000 {
+			replaceConfigs(next)
+			replaceConfigs(previous)
+		}
+	}()
+	for range 1000 {
+		AllGuildIDs()
+		GetRoleId("g", "role")
+		GetXpGiveEnabled("g")
+	}
+	<-done
+}

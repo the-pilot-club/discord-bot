@@ -2,12 +2,14 @@ package event_responses
 
 import (
 	"fmt"
+	"slices"
 
 	"github.com/bwmarrin/discordgo"
 	"github.com/getsentry/sentry-go"
 
 	"tpc-discord-bot/commands/general"
 	"tpc-discord-bot/internal/config"
+	"tpc-discord-bot/internal/interaction"
 )
 
 func HandleButtonSubmit(s *discordgo.Session, i *discordgo.InteractionCreate) {
@@ -49,17 +51,12 @@ func HandleButtonSubmit(s *discordgo.Session, i *discordgo.InteractionCreate) {
 }
 
 func onboardedRole(s *discordgo.Session, i *discordgo.InteractionCreate) {
-	oldroles := make(map[string]string)
-	newRoles := new([]string)
-	for _, r := range i.Member.Roles {
-		oldroles[r] = r
-		*newRoles = append(*newRoles, r)
-	}
-
 	roleId := config.GetRoleId(i.GuildID, "Onboarded")
-	if oldroles[roleId] == "" {
-		*newRoles = append(*newRoles, roleId)
-	} else {
+	if roleId == "" {
+		interaction.Reject(s, i, "That role is not configured on this server.")
+		return
+	}
+	if slices.Contains(i.Member.Roles, roleId) {
 		err := s.InteractionRespond(i.Interaction, &discordgo.InteractionResponse{
 			Type: discordgo.InteractionResponseChannelMessageWithSource,
 			Data: &discordgo.InteractionResponseData{
@@ -74,11 +71,10 @@ func onboardedRole(s *discordgo.Session, i *discordgo.InteractionCreate) {
 		return
 	}
 
-	_, err := s.GuildMemberEdit(i.GuildID, i.Member.User.ID, &discordgo.GuildMemberParams{
-		Roles: newRoles,
-	})
+	err := s.GuildMemberRoleAdd(i.GuildID, i.Member.User.ID, roleId)
 	if err != nil {
-		panic(err)
+		interaction.Fail(s, i, err, "Could not update your roles.")
+		return
 	}
 
 	err = s.InteractionRespond(i.Interaction, &discordgo.InteractionResponse{
@@ -95,40 +91,27 @@ func onboardedRole(s *discordgo.Session, i *discordgo.InteractionCreate) {
 }
 
 func selfAssignedRoles(s *discordgo.Session, i *discordgo.InteractionCreate, roleName string) {
-	oldroles := make(map[string]string)
-	newRoles := new([]string)
-	var isAssigned bool
 	roleId := config.GetRoleId(i.GuildID, roleName)
-	for _, r := range i.Member.Roles {
-		oldroles[r] = r
+	if roleId == "" {
+		interaction.Reject(s, i, "That role is not configured on this server.")
+		return
 	}
-
-	if oldroles[roleId] == "" {
-		for _, v := range oldroles {
-			*newRoles = append(*newRoles, v)
-		}
-		*newRoles = append(*newRoles, roleId)
-		isAssigned = true
+	isAssigned := !slices.Contains(i.Member.Roles, roleId)
+	var err error
+	if isAssigned {
+		err = s.GuildMemberRoleAdd(i.GuildID, i.Member.User.ID, roleId)
 	} else {
-		for _, v := range oldroles {
-			if v != roleId {
-				*newRoles = append(*newRoles, v)
-			}
-		}
-		isAssigned = false
+		err = s.GuildMemberRoleRemove(i.GuildID, i.Member.User.ID, roleId)
 	}
-
-	_, err := s.GuildMemberEdit(i.GuildID, i.Member.User.ID, &discordgo.GuildMemberParams{
-		Roles: newRoles,
-	})
 	if err != nil {
-		panic(err)
+		interaction.Fail(s, i, err, "Could not update your roles.")
+		return
 	}
 
 	var content string
 
 	if isAssigned {
-		content = fmt.Sprintf("You have been asssigned the %v role!", roleName)
+		content = fmt.Sprintf("You have been assigned the %v role!", roleName)
 	} else {
 		content = fmt.Sprintf("The %v role has been removed!", roleName)
 	}

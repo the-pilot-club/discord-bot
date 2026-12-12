@@ -79,6 +79,9 @@ func editLeaderboardPage(s *discordgo.Session, i *discordgo.InteractionCreate, o
 
 	embed := buildLeaderboardEmbed(page, offset)
 	components := leaderboardPaginationComponents(page, offset)
+	if components == nil {
+		components = []discordgo.MessageComponent{}
+	}
 	editLeaderboardResponse(s, i, "", []*discordgo.MessageEmbed{embed}, components)
 }
 
@@ -163,7 +166,7 @@ func leaderboardPaginationComponents(page *controllers.LeaderboardPage, offset i
 				discordgo.Button{
 					Label:    fmt.Sprintf("Page %d/%d", currentPage, totalPages),
 					Style:    discordgo.SecondaryButton,
-					CustomID: leaderboardCustomIDForOffset(offset),
+					CustomID: "leaderboard-page-label",
 					Disabled: true,
 				},
 				discordgo.Button{

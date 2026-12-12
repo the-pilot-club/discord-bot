@@ -9,6 +9,7 @@ import (
 	"os"
 	"strconv"
 	"strings"
+	"time"
 	"unicode/utf8"
 
 	"github.com/bwmarrin/discordgo"
@@ -109,7 +110,7 @@ func (c *ideaAPIClient) sendJSON(method, url string, body any, guildID string, o
 	}
 	req.Header.Set("X-API-Key", apiKey)
 
-	resp, err := (&http.Client{}).Do(req)
+	resp, err := (&http.Client{Timeout: 15 * time.Second}).Do(req)
 	if err != nil {
 		return fmt.Errorf("http request error: %w", err)
 	}
@@ -161,6 +162,18 @@ func (c *ideaAPIClient) patchIdea(guildID string, ideaNumber int, req updateIdea
 	var out ideaAPIModel
 	if err := c.sendJSON("PATCH", url, req, guildID, &out); err != nil {
 		return &out, err
+	}
+	// The beta API can return only the patched fields. Read the saved
+	// record before using its Discord IDs for an update or archive.
+	if req.MessageID == "" && out.Detail == nil && (out.MessageID == "" || out.ChannelID == "") {
+		var saved ideaAPIModel
+		if err := c.sendJSON("GET", url, nil, guildID, &saved); err != nil {
+			return nil, err
+		}
+		if saved.ID != strconv.Itoa(ideaNumber) || saved.MessageID == "" || saved.ChannelID == "" {
+			return nil, fmt.Errorf("idea %d has no saved Discord message", ideaNumber)
+		}
+		return &saved, nil
 	}
 	return &out, nil
 }

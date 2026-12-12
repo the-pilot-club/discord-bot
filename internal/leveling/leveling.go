@@ -2,7 +2,9 @@ package leveling
 
 import (
 	"errors"
+	"hash/maphash"
 	"math/rand"
+	"sync"
 	"time"
 
 	controllers "tpc-discord-bot/controllers/levels"
@@ -51,6 +53,17 @@ type leaderboardXpStore interface {
 	UpdateUserXpState(id string, level, xp, totalXp, levelXp int, guildID string) error
 }
 
+// A bounded set of locks serializes read-modify-write operations within
+// this process. Independent bot and cron processes still need API-side atomicity.
+var xpLocks [256]sync.Mutex
+var xpSeed = maphash.MakeSeed()
+
+func LockMemberXP(guildID, userID string) func() {
+	lock := &xpLocks[maphash.String(xpSeed, guildID+"/"+userID)%uint64(len(xpLocks))]
+	lock.Lock()
+	return lock.Unlock
+}
+
 func AwardXp(s *discordgo.Session, controller *controllers.LeaderboardController, guildID, userID string, amount int) (UserProgressChange, error) {
 	return awardXp(controller, guildID, userID, amount, func(newLevel int) {
 		SyncRoleRewards(s, guildID, userID, controller, newLevel)
@@ -58,6 +71,8 @@ func AwardXp(s *discordgo.Session, controller *controllers.LeaderboardController
 }
 
 func awardXp(store leaderboardXpStore, guildID, userID string, amount int, syncRoleRewards func(newLevel int)) (UserProgressChange, error) {
+	unlock := LockMemberXP(guildID, userID)
+	defer unlock()
 	stats, found, err := store.FindUserStats(userID, guildID)
 	if err != nil {
 		return UserProgressChange{}, err

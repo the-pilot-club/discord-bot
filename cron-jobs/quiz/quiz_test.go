@@ -2,11 +2,16 @@ package quiz
 
 import (
 	"errors"
+	"fmt"
 	"reflect"
+	"strings"
 	"testing"
+	"unicode/utf8"
 
 	"github.com/bwmarrin/discordgo"
 	"github.com/the-pilot-club/tpcgo"
+
+	"tpc-discord-bot/internal/leveling"
 )
 
 type fakeQuizAnswerClient struct {
@@ -173,10 +178,10 @@ func TestSendQuizAnswerAwardsMembersAcrossGuildsOffline(t *testing.T) {
 	if len(discord.messages) != 2 {
 		t.Fatalf("sent %d messages, want 2", len(discord.messages))
 	}
-	for _, message := range discord.messages {
+	for i, message := range discord.messages {
 		wantContent := buildAnswerText(
 			"<:training_team:895480894901592074> The correct answer is ||🇦 Answer A||",
-			[]string{"user-1", "user-2"},
+			[]string{wantAwards[i].userID},
 		)
 		if message.content != wantContent {
 			t.Fatalf("message content = %q, want %q", message.content, wantContent)
@@ -305,5 +310,52 @@ func TestSendQuizAnswerStopsBeforeResetOnRetrievalFailure(t *testing.T) {
 				t.Fatalf("message attempts = %d, want 0", len(discord.messages))
 			}
 		})
+	}
+}
+
+func TestDuplicateQuizResponses(t *testing.T) {
+	client := &fakeQuizAnswerClient{question: &tpcgo.QuizQuestion{ID: "q", CorrectAnswer: " a ", OptionA: "Choice"}, responses: []*tpcgo.QuizUserResponse{nil, quizResponse("u"), quizResponse("u")}}
+	discord := &fakeQuizAnswerDiscord{members: map[string]quizMemberResult{"g/u": {member: &discordgo.Member{}}}}
+	total := 0
+	err := sendQuizAnswer(quizAnswerDependencies{quizClient: client, discord: discord, guildIDs: []string{"g"}, quizChannelID: func(string) string { return "c" }, awardXp: func(_, _ string, n int) error { total += n; return nil }})
+	if err != nil || total != 25 || len(discord.messages) != 1 || discord.messages[0].content != buildAnswerText("<:training_team:895480894901592074> The correct answer is ||🇦 Choice||", []string{"u"}) {
+		t.Fatalf("XP %d, messages %v, error %v", total, discord.messages, err)
+	}
+}
+
+func TestLargeQuizResults(t *testing.T) {
+	client := &fakeQuizAnswerClient{question: &tpcgo.QuizQuestion{ID: "q", CorrectAnswer: "A", OptionA: "Choice"}}
+	discord := &fakeQuizAnswerDiscord{members: map[string]quizMemberResult{}}
+	for i := 0; i < 200; i++ {
+		id := fmt.Sprintf("%018d", i)
+		client.responses = append(client.responses, quizResponse(id))
+		discord.members["g/"+id] = quizMemberResult{member: &discordgo.Member{}}
+	}
+	err := sendQuizAnswer(quizAnswerDependencies{quizClient: client, discord: discord, guildIDs: []string{"g"}, quizChannelID: func(string) string { return "c" }, awardXp: func(_, id string, n int) error {
+		if id == "000000000000000000" {
+			return leveling.ErrXpDisabled
+		}
+		return nil
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	count := 0
+	for _, m := range discord.messages {
+		if len(m.content) > 2000 || !utf8.ValidString(m.content) || strings.Contains(m.content, "<@000000000000000000>") {
+			t.Fatalf("invalid message of length %d", len(m.content))
+		}
+		count += strings.Count(m.content, "(+25 XP)")
+	}
+	if count != 199 {
+		t.Fatalf("got %d announced awards", count)
+	}
+}
+
+func TestInvalidAnswerPreservesResponses(t *testing.T) {
+	client := &fakeQuizAnswerClient{question: &tpcgo.QuizQuestion{ID: "q", CorrectAnswer: "?"}}
+	err := sendQuizAnswer(quizAnswerDependencies{quizClient: client})
+	if err == nil || client.resetCalls != 0 || client.responseQuestionID != "" {
+		t.Fatalf("invalid answer must stop before reading or resetting responses: %v", err)
 	}
 }

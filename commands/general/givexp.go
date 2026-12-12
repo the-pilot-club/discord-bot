@@ -3,7 +3,6 @@ package general
 import (
 	"errors"
 	"fmt"
-	"strings"
 
 	"github.com/bwmarrin/discordgo"
 	"github.com/getsentry/sentry-go"
@@ -143,7 +142,7 @@ func buildXpAdjustmentEmbed(i *discordgo.InteractionCreate, targetUser *discordg
 }
 
 func leaderboardUserNotFound(err error) bool {
-	return err != nil && strings.Contains(err.Error(), "404")
+	return errors.Is(err, controllers.ErrNotFound)
 }
 
 func formatXpAmount(value int) string {
