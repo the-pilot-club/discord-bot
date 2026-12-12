@@ -1,10 +1,13 @@
 package admin
 
 import (
+	"os"
+
 	"github.com/bwmarrin/discordgo"
 	"github.com/getsentry/sentry-go"
-	"os"
+
 	"tpc-discord-bot/internal/config"
+	"tpc-discord-bot/internal/interaction"
 	static_text "tpc-discord-bot/static-text"
 )
 
@@ -39,6 +42,10 @@ func SOPCommand(s *discordgo.Session, i *discordgo.InteractionCreate) {
 		},
 	})
 
+	if err != nil {
+		interaction.Fail(s, i, err, "Could not post the SOP.")
+		return
+	}
 	rolesEmbed := &discordgo.MessageEmbed{
 		Description: static_text.SetSOPRolesText(i.GuildID),
 		Color:       3651327,
@@ -134,6 +141,10 @@ func SOPCommand(s *discordgo.Session, i *discordgo.InteractionCreate) {
 		},
 	})
 
+	if err != nil {
+		interaction.Fail(s, i, err, "Could not post the SOP.")
+		return
+	}
 	_, err = s.ChannelMessageSendComplex(config.GetChannelId(i.GuildID, "SOP"), &discordgo.MessageSend{
 		Embed: &discordgo.MessageEmbed{
 			Description: "📑 Pick your Simulator\n\nSelect your simulator:\n\n<:SimFS2020:1008378435304947792> MSFS 2020/2024\n<:Simxplane:1008374576763371520> X-Plane 11/12\n<:SimP3D:1008374664302702622> Prepar3D\n<:SimFSX:1008374722507047042> Flight Simulator X\n\n",
@@ -188,8 +199,7 @@ func SOPCommand(s *discordgo.Session, i *discordgo.InteractionCreate) {
 	})
 
 	if err != nil {
-		sentry.CaptureException(err)
-		panic(err)
+		interaction.Fail(s, i, err, "Could not post the SOP.")
 		return
 	}
 
@@ -202,7 +212,6 @@ func SOPCommand(s *discordgo.Session, i *discordgo.InteractionCreate) {
 	})
 	if err != nil {
 		sentry.CaptureException(err)
-		panic(err)
 		return
 	}
 

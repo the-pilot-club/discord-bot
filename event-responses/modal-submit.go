@@ -2,20 +2,27 @@ package event_responses
 
 import (
 	"fmt"
-	"github.com/bwmarrin/discordgo"
-	"github.com/getsentry/sentry-go"
 	"time"
+	"unicode/utf16"
+
+	"github.com/bwmarrin/discordgo"
+
+	"tpc-discord-bot/commands/charters"
 	"tpc-discord-bot/internal/config"
+	"tpc-discord-bot/internal/interaction"
 )
 
 func TrainingRequestModal(s *discordgo.Session, i *discordgo.InteractionCreate) {
 
-	modalData := i.ModalSubmitData()
-
-	name := modalData.Components[0].(*discordgo.ActionsRow).Components[0].(*discordgo.TextInput).Value
-	cid := modalData.Components[1].(*discordgo.ActionsRow).Components[0].(*discordgo.TextInput).Value
-	crs := modalData.Components[2].(*discordgo.ActionsRow).Components[0].(*discordgo.TextInput).Value
-	timee := modalData.Components[3].(*discordgo.ActionsRow).Components[0].(*discordgo.TextInput).Value
+	values, ok := modalValues(i.ModalSubmitData().Components, 4)
+	if !ok || i.Member == nil || i.Member.User == nil {
+		interaction.Reject(s, i, "This form is incomplete. Please reopen it.")
+		return
+	}
+	name := values[0]
+	cid := values[1]
+	crs := values[2]
+	timee := values[3]
 
 	embed := &discordgo.MessageEmbed{
 		Author: &discordgo.MessageEmbedAuthor{
@@ -32,10 +39,15 @@ func TrainingRequestModal(s *discordgo.Session, i *discordgo.InteractionCreate) 
 		},
 	}
 
+	if !validModalField(embed.Fields[0].Value) {
+		interaction.Reject(s, i, "Your answers are too long to post. Please shorten them and try again.")
+		return
+	}
 	message := &discordgo.MessageSend{Embeds: []*discordgo.MessageEmbed{embed}}
 
 	_, err := s.ChannelMessageSendComplex(config.GetChannelId(i.GuildID, "Training Request"), message)
 	if err != nil {
+		interaction.Fail(s, i, err, "Could not submit your training request.")
 		return
 	}
 
@@ -54,13 +66,19 @@ func TrainingRequestModal(s *discordgo.Session, i *discordgo.InteractionCreate) 
 }
 
 func ChartersAircaftRequestModal(s *discordgo.Session, i *discordgo.InteractionCreate) {
-	modalData := i.ModalSubmitData()
-
-	AirlineCode := modalData.Components[0].(*discordgo.ActionsRow).Components[0].(*discordgo.TextInput).Value
-	AircraftType := modalData.Components[1].(*discordgo.ActionsRow).Components[0].(*discordgo.TextInput).Value
-	SeatingConfig := modalData.Components[2].(*discordgo.ActionsRow).Components[0].(*discordgo.TextInput).Value
-	StartLocation := modalData.Components[3].(*discordgo.ActionsRow).Components[0].(*discordgo.TextInput).Value
-	TailNumber := modalData.Components[4].(*discordgo.ActionsRow).Components[0].(*discordgo.TextInput).Value
+	if !charters.RequirePilot(s, i) {
+		return
+	}
+	values, ok := modalValues(i.ModalSubmitData().Components, 5)
+	if !ok || i.Member == nil || i.Member.User == nil {
+		interaction.Reject(s, i, "This form is incomplete. Please reopen it.")
+		return
+	}
+	AirlineCode := values[0]
+	AircraftType := values[1]
+	SeatingConfig := values[2]
+	StartLocation := values[3]
+	TailNumber := values[4]
 
 	var Details string
 
@@ -92,16 +110,19 @@ func ChartersAircaftRequestModal(s *discordgo.Session, i *discordgo.InteractionC
 		},
 	}
 
+	if !validModalField(embed.Fields[0].Value) {
+		interaction.Reject(s, i, "Your answers are too long to post. Please shorten them and try again.")
+		return
+	}
 	message := &discordgo.MessageSend{Content: fmt.Sprintf("<@&%v>", config.GetRoleId(i.GuildID, "Charters Managers")), Embeds: []*discordgo.MessageEmbed{embed}}
 
 	_, err := s.ChannelMessageSendComplex(config.GetChannelId(i.GuildID, "Charters Requests"), message)
 	if err != nil {
-		sentry.CaptureException(err)
-		panic(err)
+		interaction.Fail(s, i, err, "Could not submit your request.")
 		return
 	}
 
-	content := fmt.Sprintf("Thank you for submitting an aircraft requests for TPC Charters. You can view your request here: <#%v>", config.GetChannelId(i.GuildID, "Charters Requests"))
+	content := fmt.Sprintf("Thank you for submitting an aircraft request for TPC Charters. You can view your request here: <#%v>", config.GetChannelId(i.GuildID, "Charters Requests"))
 	response := &discordgo.InteractionResponse{
 		Type: discordgo.InteractionResponseChannelMessageWithSource,
 		Data: &discordgo.InteractionResponseData{
@@ -116,11 +137,17 @@ func ChartersAircaftRequestModal(s *discordgo.Session, i *discordgo.InteractionC
 }
 
 func ChartersFerryRequestModal(s *discordgo.Session, i *discordgo.InteractionCreate) {
-	modalData := i.ModalSubmitData()
-
-	Aircraft := modalData.Components[0].(*discordgo.ActionsRow).Components[0].(*discordgo.TextInput).Value
-	Start := modalData.Components[1].(*discordgo.ActionsRow).Components[0].(*discordgo.TextInput).Value
-	End := modalData.Components[2].(*discordgo.ActionsRow).Components[0].(*discordgo.TextInput).Value
+	if !charters.RequirePilot(s, i) {
+		return
+	}
+	values, ok := modalValues(i.ModalSubmitData().Components, 3)
+	if !ok || i.Member == nil || i.Member.User == nil {
+		interaction.Reject(s, i, "This form is incomplete. Please reopen it.")
+		return
+	}
+	Aircraft := values[0]
+	Start := values[1]
+	End := values[2]
 
 	var Details string
 
@@ -146,16 +173,19 @@ func ChartersFerryRequestModal(s *discordgo.Session, i *discordgo.InteractionCre
 		},
 	}
 
+	if !validModalField(embed.Fields[0].Value) {
+		interaction.Reject(s, i, "Your answers are too long to post. Please shorten them and try again.")
+		return
+	}
 	message := &discordgo.MessageSend{Content: fmt.Sprintf("<@&%v>", config.GetRoleId(i.GuildID, "Charters Managers")), Embeds: []*discordgo.MessageEmbed{embed}}
 
 	_, err := s.ChannelMessageSendComplex(config.GetChannelId(i.GuildID, "Charters Requests"), message)
 	if err != nil {
-		sentry.CaptureException(err)
-		panic(err)
+		interaction.Fail(s, i, err, "Could not submit your request.")
 		return
 	}
 
-	content := fmt.Sprintf("Thank you for submitting a ferry requests for TPC Charters. You can view your request here: <#%v>", config.GetChannelId(i.GuildID, "Charters Requests"))
+	content := fmt.Sprintf("Thank you for submitting a ferry request for TPC Charters. You can view your request here: <#%v>", config.GetChannelId(i.GuildID, "Charters Requests"))
 	response := &discordgo.InteractionResponse{
 		Type: discordgo.InteractionResponseChannelMessageWithSource,
 		Data: &discordgo.InteractionResponseData{
@@ -170,12 +200,18 @@ func ChartersFerryRequestModal(s *discordgo.Session, i *discordgo.InteractionCre
 }
 
 func ChartersJoinModal(s *discordgo.Session, i *discordgo.InteractionCreate) {
-	modalData := i.ModalSubmitData()
-
-	AirlineCode := modalData.Components[0].(*discordgo.ActionsRow).Components[0].(*discordgo.TextInput).Value
-	HomeBase := modalData.Components[1].(*discordgo.ActionsRow).Components[0].(*discordgo.TextInput).Value
-	AircraftType := modalData.Components[2].(*discordgo.ActionsRow).Components[0].(*discordgo.TextInput).Value
-	SeatingConfig := modalData.Components[3].(*discordgo.ActionsRow).Components[0].(*discordgo.TextInput).Value
+	if !charters.RequirePilot(s, i) {
+		return
+	}
+	values, ok := modalValues(i.ModalSubmitData().Components, 4)
+	if !ok || i.Member == nil || i.Member.User == nil {
+		interaction.Reject(s, i, "This form is incomplete. Please reopen it.")
+		return
+	}
+	AirlineCode := values[0]
+	HomeBase := values[1]
+	AircraftType := values[2]
+	SeatingConfig := values[3]
 
 	var Details string
 
@@ -201,16 +237,19 @@ func ChartersJoinModal(s *discordgo.Session, i *discordgo.InteractionCreate) {
 		},
 	}
 
+	if !validModalField(embed.Fields[0].Value) {
+		interaction.Reject(s, i, "Your answers are too long to post. Please shorten them and try again.")
+		return
+	}
 	message := &discordgo.MessageSend{Content: fmt.Sprintf("<@&%v>", config.GetRoleId(i.GuildID, "Charters Managers")), Embeds: []*discordgo.MessageEmbed{embed}}
 
 	_, err := s.ChannelMessageSendComplex(config.GetChannelId(i.GuildID, "Charters Requests"), message)
 	if err != nil {
-		sentry.CaptureException(err)
-		panic(err)
+		interaction.Fail(s, i, err, "Could not submit your request.")
 		return
 	}
 
-	content := fmt.Sprintf("Thank you for submitting a join requests for TPC Charters. You can view your request here: <#%v>", config.GetChannelId(i.GuildID, "Charters Requests"))
+	content := fmt.Sprintf("Thank you for submitting a join request for TPC Charters. You can view your request here: <#%v>", config.GetChannelId(i.GuildID, "Charters Requests"))
 	response := &discordgo.InteractionResponse{
 		Type: discordgo.InteractionResponseChannelMessageWithSource,
 		Data: &discordgo.InteractionResponseData{
@@ -222,4 +261,27 @@ func ChartersJoinModal(s *discordgo.Session, i *discordgo.InteractionCreate) {
 	if err != nil {
 		return
 	}
+}
+
+func validModalField(text string) bool { return len(utf16.Encode([]rune(text))) <= 1024 }
+
+func modalValues(rows []discordgo.MessageComponent, count int) ([]string, bool) {
+	if len(rows) != count {
+		return nil, false
+	}
+	values := make([]string, count)
+
+	for k, row := range rows {
+		r, ok := row.(*discordgo.ActionsRow)
+		if !ok || r == nil || len(r.Components) != 1 {
+			return nil, false
+		}
+		input, ok := r.Components[0].(*discordgo.TextInput)
+		if !ok || input == nil {
+			return nil, false
+		}
+
+		values[k] = input.Value
+	}
+	return values, true
 }
